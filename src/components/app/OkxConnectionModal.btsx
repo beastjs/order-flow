@@ -86,13 +86,14 @@ dialog.wallet-modal.topup(className="m-auto! backdrop:bg-black/70 [&:not([open])
     fragment
       if connection
         .topup-status(role="status")
-          strong #{connection.mode === "demo" ? "OKX demo account connected" : "OKX live account connected"}
+          strong #{connection.mode === "demo" ? "OKX Demo Trading" : "OKX live account"}
+            span(className='font-[300] text-[12px] text-emerald-400! uppercase left-3 relative!') connected ✓
           span API key ending in #{connection.keySuffix}
       if !data.enabled
         p.topup-note My OKX trading is unavailable on this deployment.
       elseif !connection || editing
         form.topup-step(aria-busy={submitting} onSubmit={(e) => { e.preventDefault(); if (!busy) void form.handleSubmit(); }})
-          p.topup-note Use a dedicated global OKX sub-account in Futures or Multi-currency margin mode with Long/short positions. Create a key with Read and Trade permissions only.
+          p.topup-note Use a dedicated global OKX subaccount. Set Account mode to Futures or Multi-currency margin and Position mode to Hedge (Long/short). Use a key from that subaccount with Read and Trade permissions only.
           fieldset.topup-step(className="min-w-0 border-0 p-0" disabled={busy})
             Field(name="mode" children={(field) => createElement(EnvironmentInput, { mode: field.state.value, onChange: field.handleChange })})
             each fieldInfo in fields key fieldInfo.name

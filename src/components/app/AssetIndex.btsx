@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "octane";
 import { animate, useReducedMotion, type Transition } from "@octanejs/motion";
 import { okxChangePct, useInView, useOkxSparkline, useOkxTicker } from "@/hooks/useOkx";
 import { useHlAssetCtx, useHlSparkline } from "@/hooks/useHyperliquid";
-import { Link } from "@octanejs/tanstack-router";
+import { Link, useRouter } from "@octanejs/tanstack-router";
 import type { OkxTicker } from "@/lib/okx";
 import { hlChangePct, type HlAssetCtx } from "@/lib/hyperliquid";
 import { assetIdOf, CATEGORY_LABEL, fmtCompact, fmtPrice, glyphSrc, sparkPaths, venueSearch, type AssetIndexItem, type MarketVenue } from "./assetFormat";
@@ -25,6 +25,8 @@ module
     foot: string
   }
 
+  type WaitForSearch = () => Promise<unknown> | undefined;
+
 component AssetGlyph
   props { base, venue = "okx", coin, size=22 }: { base: string; venue?: MarketVenue; coin?: string, size?: number }
   setup const [failed, setFailed] = useState(false);
@@ -43,14 +45,28 @@ component AssetGlyph
         ~ )
 
 component AssetCardView
-  props { item, quote, closes, cardRef }: { item: AssetIndexItem; quote: CardQuote; closes: number[]; cardRef: { current: HTMLElement | null } }
+  props { item, quote, closes, cardRef, waitForSearch }: { item: AssetIndexItem; quote: CardQuote; closes: number[]; cardRef: { current: HTMLElement | null }; waitForSearch?: WaitForSearch }
   setup
+    const router = useRouter();
     const venue = item.venue ?? "okx";
+    const destination = { to: "/perps/$assetId", params: { assetId: assetIdOf({ ...item, venue }) }, search: venueSearch(venue) } as const;
+    const openAfterSearch = async (event: MouseEvent) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      let pending = waitForSearch?.();
+      if (!pending) return;
+      event.preventDefault();
+      const { pathname } = router.history.location;
+      while (pending && router.history.location.pathname === pathname) {
+        await pending;
+        pending = waitForSearch?.();
+      }
+      if (router.history.location.pathname === pathname) void router.navigate(destination);
+    };
     const series = quote.last !== undefined && closes.length ? [...closes.slice(0, -1), quote.last] : closes;
     const paths = sparkPaths(series, sparkWidth, sparkHeight);
     const up = (quote.change ?? 0) >= 0;
     const gradId = `spark-${venue}-${item.instId}`;
-  Link.asset-index-link(to="/perps/$assetId" params={{ assetId: assetIdOf({ ...item, venue }) }} search={venueSearch(venue)} aria-label={`${item.base} perpetual`})
+  Link.asset-index-link({...destination} onClick={waitForSearch ? openAfterSearch : undefined} aria-label={`${item.base} perpetual`})
     article.asset-index(className='dark:hover:shadow-[inset_0px_1px_0px_0px_rgba(255,255,255,0.18)]! ' ref={cardRef} data-up={up ? "1" : "0"} data-category={item.category})
       header.asset-index-head
         AssetGlyph(base={item.base} venue={venue} coin={item.instId} size={24})
@@ -105,7 +121,7 @@ component AssetCardView
       //   span(className='tracking-tightest') #{quote.foot}
 
 component OkxCard
-  props { item, initial, live }: { item: AssetIndexItem; initial?: OkxTicker; live: boolean }
+  props { item, initial, live, waitForSearch }: { item: AssetIndexItem; initial?: OkxTicker; live: boolean; waitForSearch?: WaitForSearch }
   setup
     const { ref, visible, seen } = useInView<HTMLElement>("300px");
     // Stream only while on screen; keep the last live print when scrolled away.
@@ -120,10 +136,10 @@ component OkxCard
       turnover: ticker ? ticker.volCcy24h * ticker.last : NaN,
       foot: ticker ? `H ${fmtPrice(ticker.high24h, item.tickSz)} · L ${fmtPrice(ticker.low24h, item.tickSz)}` : "",
     };
-  AssetCardView(item={item} quote={quote} closes={closes} cardRef={ref})
+  AssetCardView(item={item} quote={quote} closes={closes} cardRef={ref} waitForSearch={waitForSearch})
 
 component HlCard
-  props { item, initial, live }: { item: AssetIndexItem; initial?: HlAssetCtx; live: boolean }
+  props { item, initial, live, waitForSearch }: { item: AssetIndexItem; initial?: HlAssetCtx; live: boolean; waitForSearch?: WaitForSearch }
   setup
     const { ref, visible, seen } = useInView<HTMLElement>("300px");
     const streamed = useHlAssetCtx(live && visible ? item.instId : null, 1000);
@@ -137,11 +153,11 @@ component HlCard
       turnover: ctx ? ctx.dayNtlVlm : NaN,
       foot: ctx ? `OI $${fmtCompact(ctx.openInterest * ctx.markPx)} · Fund ${(ctx.funding * 100).toFixed(4)}%` : "",
     };
-  AssetCardView(item={item} quote={quote} closes={closes} cardRef={ref})
+  AssetCardView(item={item} quote={quote} closes={closes} cardRef={ref} waitForSearch={waitForSearch})
 
-props { item, initial, live = true }: { item: AssetIndexItem; initial?: OkxTicker | HlAssetCtx; live?: boolean }
+props { item, initial, live = true, waitForSearch }: { item: AssetIndexItem; initial?: OkxTicker | HlAssetCtx; live?: boolean; waitForSearch?: WaitForSearch }
 
 if item.venue === "hyperliquid"
-  HlCard(item={item} initial={initial as HlAssetCtx | undefined} live={live})
+  HlCard(item={item} initial={initial as HlAssetCtx | undefined} live={live} waitForSearch={waitForSearch})
 else
-  OkxCard(item={item} initial={initial as OkxTicker | undefined} live={live})
+  OkxCard(item={item} initial={initial as OkxTicker | undefined} live={live} waitForSearch={waitForSearch})

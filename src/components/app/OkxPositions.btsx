@@ -1,28 +1,54 @@
+import { createElement } from "octane";
 import { Link } from "@octanejs/tanstack-router";
-import { usePersonalPositions } from "@/hooks/useLiveAccount";
-import { AssetGlyph } from "./AssetIndex.btsx";
-import { fmtPrice, fmtSize } from "./assetFormat";
+import { useOkxConnection, type useOkxPositions } from "@/hooks/useLiveAccount";
+import { useOkxPositionFunding } from "@/hooks/useOkxPositionFunding";
+import { usePaperQuotes } from "@/hooks/usePaperQuotes";
+import { estimateNetClosePnl, liquidationPrice } from "@/lib/paper/math";
+import PositionRow from "./PositionRow.btsx";
+import { Icon } from '@/lib/icons';
 
-setup const { rows, error } = usePersonalPositions();
+props { rows, error, loading }: ReturnType<typeof useOkxPositions>
+setup
+  const quoteFor = usePaperQuotes(rows.map(({ instId }) => instId), 500);
+  const { data: okxStatus } = useOkxConnection();
+  const fundingKey = rows.filter((row) => row.okxConnectionId && row.status !== "opening").map((row) => `${row._id}:${row.contractsSz}`).join(",");
+  const fundingFor = useOkxPositionFunding(fundingKey ? okxStatus?.connection?.revision : undefined, fundingKey);
 
-if error || rows.length
-  section.trade-history(aria-label="My OKX positions")
-    header.ap-panel-head
-      h2 My OKX positions
-    if error
-      p.sim-error(role="alert") Could not load your My OKX positions.
+if loading || error || rows.length
+  section(aria-label="Open OKX positions")
+    if loading
+      p.lp-grid-empty(role="status") Loading OKX positions…
+    elseif error
+      p.sim-error(role="alert") Could not load your OKX positions.
     else
-      .lp-asset-grid.trade-history-grid
+      .pos-list
+        header.ap-panel-head
+          h2(className='flex items-center gap-2')
+            Icon(name='okx' className='text-(--text-primary)')
+            strong OKX Live
         each position in rows key position._id
-          Link.asset-index.asset-index-link(to="/perps/$assetId" params={{ assetId: position.base }} search={{ trade: "personal" }} aria-label={`Manage ${position.base} position on My OKX`})
-            AssetGlyph(base={position.base} size={24})
-            span.asset-index-name
-              strong #{position.base}
-              span.pos-side(className={position.side === "up" ? "is-up" : "is-down"}) #{position.side === "up" ? "Up" : "Down"} · #{position.leverage}× · #{position.okxMode === "demo" ? "Demo" : "Live"}
-            span.asset-index-name
-              if position.status === "open"
-                fragment
-                  strong #{fmtSize(position.size)} #{position.base}
-                  span.sim-muted Entry #{fmtPrice(position.entry)}
-              else
-                span(role="status") #{position.status === "opening" ? "Opening on OKX…" : "Closing on OKX…"}
+          scope
+            setup
+              const personal = Boolean(position.okxConnectionId);
+              const account = personal ? "My OKX" : "CFX";
+              const environment = position.okxMode === "demo" ? " · Demo" : position.okxMode === "live" ? " · Live" : "";
+              const label = `${account}${environment}`;
+              const search = { trade: personal ? "personal" as const : "live" as const };
+              const quote = quoteFor(position.instId);
+              const mark = quote.mark ?? quote.last;
+              const opening = position.status === "opening";
+              const funding = personal ? fundingFor(position) : undefined;
+              const pnl = opening ? null : estimateNetClosePnl(position, quote, search.trade, funding);
+            PositionRow(
+              ~ asset={{ assetId: position.base, base: position.base, venue: "okx", search }}
+              ~ position={position}
+              ~ mark={mark}
+              ~ liquidation={!personal && !opening && mark ? liquidationPrice(position) : undefined}
+              ~ pnl={pnl}
+              ~ pnlTitle={personal && funding === undefined ? "OKX funding unavailable for this estimate" : undefined}
+              ~ opening={opening}
+              ~ detail={createElement("span", { className: "sim-muted whitespace-normal portrait:text-right" }, label)}
+              ~ )
+              if position.status !== "open"
+                span.sim-muted.whitespace-nowrap.ps-4(role="status") #{opening ? "Opening on OKX…" : "Closing on OKX…"}
+              Link.pos-close(to="/perps/$assetId" params={{ assetId: position.base }} search={search} aria-label={`Manage ${position.base} position on ${label}`} className="m-3 inline-flex min-h-12 items-center no-underline portrait:ms-auto!") Manage

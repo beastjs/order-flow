@@ -90,6 +90,19 @@ export async function getIsolatedPositionSize(account: OkxAccount, instId: strin
   return size;
 }
 
+export async function getIsolatedPositionFunding(account: OkxAccount) {
+  const rows = await privateCall<{ instId: string; posSide: string; mgnMode: string; pos: string; fundingFee?: string }>(
+    account, "GET", "/api/v5/account/positions?instType=SWAP",
+  );
+  return rows.flatMap(({ instId, posSide, mgnMode, pos, fundingFee }) => {
+    if (mgnMode !== "isolated" || (posSide !== "long" && posSide !== "short") || !instId.endsWith("-USDT-SWAP")) return [];
+    const contracts = Number(pos);
+    const funding = Number(fundingFee);
+    if (!Number.isFinite(contracts) || contracts <= 0 || !fundingFee?.trim() || !Number.isFinite(funding)) return [];
+    return [{ instId, side: posSide === "long" ? "up" as const : "down" as const, contracts, funding }];
+  });
+}
+
 /** Orders need long/short (hedge) mode so users' longs and shorts don't net out. */
 export async function ensureLongShortMode(account: OkxAccount): Promise<void> {
   const cfg = await getAccountConfig(account);

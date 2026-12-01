@@ -5,6 +5,8 @@ import type { PaperPosition, PaperSide } from '@/lib/paper/paper'
 import { convexErrorMessage, useConvexAuth, useConvexQuery } from './useConvex'
 import type { SimResult } from './usePaperAccount'
 
+export type TradeMode = 'paper' | 'live' | 'personal'
+
 // ─── Real orders on the platform OKX account ─────────────────────
 // Same shape the simulator uses for paper, backed by liveTrading.*:
 // balance = USD (top-ups), prices/fills come from OKX, never the client.
@@ -22,9 +24,9 @@ export interface LiveConfig {
 export interface LiveAccount {
   config: LiveConfig | undefined
   loading: boolean
-  /** Free USD balance (top-ups minus margin in use). */
+  /** Free CFX USD balance or available USDT on the connected OKX account. */
   balance: number | null
-  position: PaperPosition | null
+  position: (PaperPosition & { contractsSz: string }) | null
   /** opening / closing while an order is in flight on OKX. */
   status: 'opening' | 'open' | 'closing' | null
   balanceError: string | null
@@ -39,16 +41,17 @@ export function useLiveConfig(): LiveConfig | undefined {
 
 export function useOkxConnection() {
   const authed = useConvexAuth().isAuthenticated
-  return useConvexQuery(api.okxConnections.status, authed ? {} : 'skip')
+  const result = useConvexQuery(api.okxConnections.status, authed ? {} : 'skip')
+  return authed ? result : { data: undefined, error: null }
 }
 
-export function usePersonalPositions() {
+export function useOkxPositions() {
   const { isAuthenticated } = useConvexAuth()
-  const { data, error } = useConvexQuery(api.liveTrading.personalPositions, isAuthenticated ? {} : 'skip')
-  return { rows: isAuthenticated ? data ?? [] : [], error: isAuthenticated ? error : null }
+  const { data, error } = useConvexQuery(api.liveTrading.openPositions, isAuthenticated ? {} : 'skip')
+  return { rows: isAuthenticated ? data ?? [] : [], error: isAuthenticated ? error : null, loading: isAuthenticated && data === undefined && !error }
 }
 
-export function useLiveAccount(instId: string, venue: 'paper' | 'live' | 'personal', revision?: string): LiveAccount {
+export function useLiveAccount(instId: string, venue: TradeMode, revision?: string): LiveAccount {
   const authed = useConvexAuth().isAuthenticated
   const on = Boolean(convex) && authed && venue !== 'paper'
   const personal = venue === 'personal'
@@ -62,15 +65,15 @@ export function useLiveAccount(instId: string, venue: 'paper' | 'live' | 'person
   useEffect(() => {
     if (!balanceKey || !convex || remote.data === undefined) return
     let active = true
-    void convex.action(api.okxConnections.balance, {}).then(
+    void convex.action(api.okxConnections.balance, { connectionRevision: revision }).then(
       (balance) => { if (active) setOkxBalance({ key: balanceKey, balance, error: null }) },
       (e: unknown) => { if (active) setOkxBalance({ key: balanceKey, balance: null, error: convexErrorMessage(e) }) },
     )
     return () => { active = false }
-  }, [balanceKey, remote.data !== undefined])
+  }, [balanceKey, revision, remote.data !== undefined])
   const currentBalance = balanceKey && okxBalance?.key === balanceKey ? okxBalance : null
 
-  const position: PaperPosition | null =
+  const position: LiveAccount['position'] =
     doc && doc.status !== 'opening'
       ? {
           instId: doc.instId,
@@ -79,6 +82,7 @@ export function useLiveAccount(instId: string, venue: 'paper' | 'live' | 'person
           leverage: doc.leverage,
           entry: doc.entry,
           size: doc.size,
+          contractsSz: doc.contractsSz,
           openFee: doc.openFee,
           openedAt: doc.openedAt ?? 0
         }
@@ -87,7 +91,7 @@ export function useLiveAccount(instId: string, venue: 'paper' | 'live' | 'person
   return {
     config,
     loading: on && (remote.data === undefined ? !remote.error : personal ? Boolean(balanceKey && !currentBalance && !doc) : usd.data === undefined),
-    balance: personal ? currentBalance?.balance ?? null : usd.data ?? null,
+    balance: !on ? null : personal ? currentBalance?.balance ?? null : usd.data ?? null,
     balanceError: remote.error ? 'Could not load the current OKX position.' : currentBalance?.error ?? null,
     refreshBalance: () => setRefresh((n) => n + 1),
     position,
@@ -120,6 +124,8 @@ export function useLiveAccount(instId: string, venue: 'paper' | 'live' | 'person
         }
       } catch (e) {
         return { result: null, error: convexErrorMessage(e) }
+      } finally {
+        if (personal) setRefresh((n) => n + 1)
       }
     }
   }

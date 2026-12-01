@@ -1,0 +1,50 @@
+import type { PaperSide } from "@/lib/paper/math";
+import { cn } from "@/lib/utils";
+import { fmtPct, fmtPrice, fmtSize, fmtUsd } from "./assetFormat";
+
+module
+  interface Props {
+    base: string;
+    side: PaperSide;
+    leverage: number;
+    size: number;
+    margin: number;
+    entry: number;
+    mark?: number;
+    tickSz?: number;
+    pnl: number | null;
+    pnlLabel: string;
+    pnlTitle: string;
+    roe?: number;
+    liquidation?: number;
+    liquidationLabel?: string;
+  }
+
+props { base, side, leverage, size, margin, entry, mark, tickSz, pnl, pnlLabel, pnlTitle, roe, liquidation, liquidationLabel }: Props
+setup const up = side === "up";
+
+.sim-open-top
+  span(className={cn("sim-badge", up ? "is-up" : "is-down")})
+    span(className={cn("text-[14px]!", { "relative! -bottom-0.25!": !up })}) #{up ? "↑" : "↓"}
+    span(className="px-1!") #{up ? "Up" : "Down"}
+    span(className="font-[700] ps-2!")
+      | #{leverage}
+      span(className="font-[450]") X
+  span.sim-muted #{fmtSize(size)} #{base} · #{fmtUsd(margin)} margin
+.sim-pnl(title={pnlTitle})
+  span.sim-muted #{pnlLabel}
+  strong(className={pnl === null ? undefined : pnl >= 0 ? "is-up" : "is-down"}) #{fmtUsd(pnl, true)}
+dl.sim-rows(className="flex-1! h-full flex flex-col")
+  .sim-row
+    dt ROE
+    dd(className={roe === undefined ? undefined : roe >= 0 ? "is-up" : "is-down"}) #{fmtPct(roe, 1)}
+  .sim-row
+    dt Entry
+    dd #{fmtPrice(entry, tickSz)}
+  .sim-row
+    dt Mark
+    dd #{fmtPrice(mark, tickSz)}
+  if liquidationLabel
+    .sim-row
+      dt #{liquidationLabel}
+      dd.is-down #{fmtPrice(liquidation, tickSz)}

@@ -4,8 +4,8 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { action, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
 import { currentUser, requireUser } from "./lib/auth";
 import { ACTIVE_LIVE_STATUSES, connectionForUser, encryptCredentials, personalAccount, personalTradingEnabled } from "./lib/okxCredentials";
-import { getAccountConfig, getAvailableUsdt, tradingConfig } from "./lib/okxTrade";
-import schema, { okxConnectionFields, okxMode } from "./schema";
+import { getAccountConfig, getAvailableUsdt, getIsolatedPositionFunding, tradingConfig } from "./lib/okxTrade";
+import schema, { okxConnectionFields, okxMode, side } from "./schema";
 
 export const status = query({
   args: {},
@@ -93,8 +93,11 @@ export const connect = action({
     if (!config?.uid || permissions.size !== 2 || !permissions.has("read_only") || !permissions.has("trade")) {
       throw new ConvexError("Use an OKX API key with Read and Trade permissions only.");
     }
-    if ((config.acctLv !== "2" && config.acctLv !== "3") || config.posMode !== "long_short_mode") {
-      throw new ConvexError("In OKX, select Futures or Multi-currency margin account mode and Long/short position mode.");
+    if (config.acctLv !== "2" && config.acctLv !== "3") {
+      throw new ConvexError("Select Futures or Multi-currency margin under Account mode in the OKX subaccount that owns this API key.");
+    }
+    if (config.posMode !== "long_short_mode") {
+      throw new ConvexError("Select Hedge mode (Long/short) under Trade settings → Trading mode → Position mode in the OKX subaccount that owns this API key.");
     }
     const accountUid = config.uid;
     const encrypted = await encryptCredentials({ userId, mode, accountUid }, credentials);
@@ -119,14 +122,27 @@ export const disconnect = mutation({
 });
 
 export const balance = action({
-  args: {},
+  args: { connectionRevision: v.optional(v.string()) },
   returns: v.number(),
-  handler: async (ctx): Promise<number> => {
+  handler: async (ctx, { connectionRevision }): Promise<number> => {
     const { connection }: { connection: Doc<"okxConnections"> | null } = await ctx.runQuery(internal.okxConnections.readMine, {});
     if (!connection) throw new ConvexError("Connect your OKX account first.");
+    if (connectionRevision !== undefined && connection.iv !== connectionRevision) {
+      throw new ConvexError("Your OKX connection changed. Refresh the balance.");
+    }
     const account = await personalAccount(connection);
     return await getAvailableUsdt(account).catch(() => {
       throw new ConvexError("Could not read your OKX balance. Check your connection or refresh the balance.");
     });
+  },
+});
+
+export const positionFunding = action({
+  args: { connectionRevision: v.string() },
+  returns: v.array(v.object({ instId: v.string(), side, contracts: v.number(), funding: v.number() })),
+  handler: async (ctx, { connectionRevision }): Promise<Awaited<ReturnType<typeof getIsolatedPositionFunding>>> => {
+    const { connection }: { connection: Doc<"okxConnections"> | null } = await ctx.runQuery(internal.okxConnections.readMine, {});
+    if (!connection || connection.iv !== connectionRevision) throw new ConvexError("Your OKX connection changed.");
+    return await getIsolatedPositionFunding(await personalAccount(connection));
   },
 });

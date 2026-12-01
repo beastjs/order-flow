@@ -1,6 +1,6 @@
 import { useSmoothScroll } from "@/hooks/useSmoothScroll";
-import { useEffect, useState } from "octane";
-import { Link, useParams, useSearch } from "@octanejs/tanstack-router";
+import { useEffect, useLinkedState, useState } from "octane";
+import { Link, useCanGoBack, useParams, useRouter, useSearch } from "@octanejs/tanstack-router";
 import SiteNav from "./SiteNav.btsx";
 import PriceChart from "@/components/app/PriceChart.btsx";
 import PositionSimulator from "@/components/app/PositionSimulator.btsx";
@@ -9,8 +9,12 @@ import { hlPaperId } from "@/lib/paper/instruments";
 import { api } from "../../convex/_generated/api";
 import { convex } from "@/lib/convex/client";
 import { useConvexQuery } from "@/hooks/useConvex";
-import { RANGE_LABELS, useHlAssetView, useOkxAssetView, type AssetMeta, type AssetView, type RangeKey } from "@/hooks/useAssetView";
-import { toHlCoin } from "@/lib/hyperliquid";
+import { useLiveAccount, useOkxConnection, type TradeMode } from "@/hooks/useLiveAccount";
+import { useHlTradingAccount } from "@/hooks/useHlTradingAccount";
+import type { TradingBalance } from "@/hooks/useTradingBalance";
+import { useWallet } from "@/wallet/context.btsx";
+import { RANGE_LABELS, useHlAssetView, useOkxAssetView, type RangeKey } from "@/hooks/useAssetView";
+import { splitHlCoin, toHlCoin } from "@/lib/hyperliquid";
 import { CATEGORY_LABEL, VENUE_LABEL, fmtCompact, fmtPct, fmtPrice, fmtSize, glyphSrc, instIdFromAssetId, terminalHref, venueSearch, type MarketVenue } from "@/components/app/assetFormat";
 import { cn } from "@/lib/utils";
 import Middot from "@/components/ui/Middot.btsx";
@@ -41,6 +45,16 @@ component Stat
     span #{label}
     strong(className={tone === "up" ? "is-up" : tone === "down" ? "is-down" : undefined}) #{value}
 
+component AssetBack
+  props { venue }: { venue: MarketVenue }
+  setup
+    const { history } = useRouter();
+    const canGoBack = useCanGoBack();
+  if canGoBack
+    button.ap-back(type="button" className="cursor-pointer bg-transparent" onClick={() => history.back()}) ← Back
+  else
+    Link.ap-back(to="/perps" search={venueSearch(venue)}) ← All markets
+
 component PositionUserCounts
   props { instId }: { instId: string }
   setup
@@ -64,26 +78,13 @@ component PositionUserCounts
     if error || failed
       span.ap-position-user-status Counts unavailable
 
-component HyperliquidTrading
-  props { inst, view }: { inst: AssetMeta; view: AssetView }
-  setup
-    const [live, setLive] = useState(false);
-    const quote = { bid: view.book?.bids[0]?.price, ask: view.book?.asks[0]?.price };
-  .min-w-0
-    .sim-venue.mb-2(role="radiogroup" aria-label="Hyperliquid trading mode")
-      button.sim-venue-opt(type="button" role="radio" aria-checked={!live} className={!live && "is-active"} onClick={() => setLive(false)}) Paper
-      button.sim-venue-opt.is-live(type="button" role="radio" aria-checked={live} className={live && "is-active"} onClick={() => setLive(true)}) Live
-    if live
-      HyperliquidOrderTicket(coin={inst.instId} base={inst.base})
-    else
-      PositionSimulator(instId={hlPaperId(inst.instId)} base={inst.base} tickSz={inst.tickSz} maxLeverage={inst.maxLeverage} markPx={view.markPx} hyperliquidQuote={quote})
-
 setup
   const scrollRef = useSmoothScroll<HTMLDivElement>();
   const { assetId } = useParams({ strict: false }) as { assetId: string };
-  const search = useSearch({ strict: false }) as { venue?: "hyperliquid"; trade?: "personal" };
+  const search = useSearch({ strict: false }) as { venue?: "hyperliquid"; trade?: Exclude<TradeMode, "paper"> };
   const venue: MarketVenue = search.venue === "hyperliquid" ? "hyperliquid" : "okx";
   const isHl = venue === "hyperliquid";
+  const [trade, setTrade] = useLinkedState(`${venue}:${assetId}:${search.trade ?? ""}`, (): TradeMode => search.trade ?? "paper");
   const [range, setRange] = useState<RangeKey>("1d");
   const [now, setNow] = useState(0);
 
@@ -99,7 +100,7 @@ setup
   const v = isHl ? hlView : okxView;
   const inst = v.meta;
   const coin = isHl ? inst?.instId ?? toHlCoin(assetId) : assetId;
-  const title = inst?.base ?? coin;
+  const title = inst?.base ?? (isHl ? splitHlCoin(coin).base : coin);
 
   const tick = inst?.tickSz;
   const up = (v.change ?? 0) >= 0;
@@ -110,20 +111,41 @@ setup
   // Hyperliquid's ctx mid lags the book; center the book on its own touch.
   const bookMid = isHl && book && book.bids[0] && book.asks[0] ? (book.bids[0].price + book.asks[0].price) / 2 : v.last;
   const terminal = inst ? terminalHref(inst, venue) : null;
+  const okxConnection = useOkxConnection();
+  const connection = okxConnection.data?.connection;
+  const okxAccount = useLiveAccount(instIdFromAssetId(assetId), isHl ? "paper" : trade, connection?.revision);
+  const wallet = useWallet();
+  const hlLive = isHl && trade === "live";
+  const hlAddress = hlLive && wallet.isConnected && wallet.accountType === "json-rpc" ? wallet.address : undefined;
+  const hlTrading = useHlTradingAccount(hlAddress, isHl ? inst?.instId : undefined);
+  const [buy, setBuy] = useLinkedState(`${coin}:${hlAddress ?? ""}`, () => true);
+  const hlMargin = Number(hlTrading.account?.asset.availableToTrade?.[buy ? 0 : 1]);
+  const hlBalance: TradingBalance = { label: "Hyperliquid margin", balance: Number.isFinite(hlMargin) ? hlMargin : null, currency: "USD" };
+  const hlQuote = { bid: book?.bids[0]?.price, ask: book?.asks[0]?.price };
+  let tradingBalance: TradingBalance | undefined;
+  if (hlLive) {
+    tradingBalance = hlBalance;
+  } else if (trade === "personal") {
+    const label = connection?.mode === "demo" ? "My OKX demo" : connection?.mode === "live" ? "My OKX live" : "My OKX";
+    tradingBalance = { label, balance: okxAccount.balance, currency: "USDT" };
+  } else if (trade === "live") {
+    const label = okxAccount.config?.mode === "demo" ? "CFX · OKX demo" : "CFX";
+    tradingBalance = { label, balance: okxAccount.balance, currency: "USD" };
+  }
 
 .site( ref={scrollRef})
-  SiteNav
+  SiteNav(tradingBalance={tradingBalance})
   if inst === null
     section.lp-page-head(className='portrait:w-screen!')
       p.lp-eyebrow
-        Link(to="/perps" search={venueSearch(venue)}) ← All markets
+        AssetBack(venue={venue})
       h1.lp-page-title #{title}
-      p.lp-page-sub #{VENUE_LABEL[venue]} doesn’t list a live #{isHl ? "" : "USDT "}perpetual for “#{assetId}”.
+      p.lp-page-sub #{VENUE_LABEL[venue]} doesn’t list a live #{isHl ? "" : "USDT "}perpetual for “#{title}”.
   else
     .ap-body
       section.ap-head(className='portrait:-mt-6!')
         div(className='flex items-center justify-between')
-          Link.ap-back(to={'/perps'} search={venueSearch(venue)}) ← All markets
+          AssetBack(venue={venue})
           span(className='font-mono text-sm uppercase!') #{VENUE_LABEL[venue]}
         .ap-title
           Glyph(base={title} coin={coin} venue={venue})
@@ -153,15 +175,18 @@ setup
                   span.lp-live-dot
                 | #{x.label}
           PriceChart(key={`${venue}:${assetId}:${range}`} candles={v.candles} tickSz={tick} loading={v.candlesLoading} live={range === "live"})
-        if isHl && inst
-          HyperliquidTrading(key={inst.instId} inst={inst} view={v})
-        elseif inst
-          PositionSimulator(key={`${inst.instId}:${search.trade ?? ""}`} instId={inst.instId} base={inst.base} tickSz={tick} maxLeverage={inst.maxLeverage} ticker={v.okxTicker} markPx={v.markPx} startPersonal={search.trade === "personal"})
-        else
+        if !inst
           section.sim(aria-busy="true")
             header.sim-head
               h2 Simulate a position
             .sim-loading(role="status") Loading market data…
+        elseif isHl
+          if hlLive
+            HyperliquidOrderTicket(key={inst.instId} coin={inst.instId} base={inst.base} tickSz={tick} maxLeverage={inst.maxLeverage} markPx={v.markPx} quote={hlQuote} trading={hlTrading} balance={hlBalance} buy={buy} setBuy={setBuy} setVenue={setTrade})
+          else
+            PositionSimulator(key={inst.instId} instId={hlPaperId(inst.instId)} base={inst.base} tickSz={tick} maxLeverage={inst.maxLeverage} markPx={v.markPx} hyperliquidQuote={hlQuote} venue="paper" setVenue={setTrade} liveAcct={okxAccount} okxConnection={okxConnection})
+        else
+          PositionSimulator(key={inst.instId} instId={inst.instId} base={inst.base} tickSz={tick} maxLeverage={inst.maxLeverage} ticker={v.okxTicker} markPx={v.markPx} venue={trade} setVenue={setTrade} liveAcct={okxAccount} okxConnection={okxConnection})
 
       section.ap-stats
         Stat(label="Mark price" value={fmtPrice(v.markPx, tick)})

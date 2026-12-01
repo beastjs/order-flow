@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from "octane";
+import { useLinkedState, useState, useSyncExternalStore } from "octane";
 import { Link } from "@octanejs/tanstack-router";
 import { api } from "@@/convex/_generated/api";
 import type { Doc } from "@@/convex/_generated/dataModel";
@@ -7,6 +7,7 @@ import { autoExitLabels, paperStore, TAKER_FEE, type PaperFill } from "@/lib/pap
 import { paperAsset } from "@/lib/paper/instruments";
 import { cn } from "@/lib/utils";
 import { AssetGlyph } from "./AssetIndex.btsx";
+import HyperliquidTradeHistory from "./HyperliquidTradeHistory.btsx";
 import { fmtExitPrice, fmtPct, fmtPrice, fmtSize } from "./assetFormat";
 import { Icon, type IconName } from '@/lib/icons';
 
@@ -41,7 +42,7 @@ component TradeRow
     const takeProfit = targets?.takeProfit ?? null;
     const followUp = "followUpOrder" in trade ? trade.followUpOrder : undefined;
     const followUpResult = "followUpResult" in trade ? trade.followUpResult : undefined;
-    const followUpBase = followUp && paperAsset(followUp.instId).assetId;
+    const followUpBase = followUp && paperAsset(followUp.instId).base;
     const priceInputs = { side: trade.side, entry: trade.entry, size, openFee };
     const closeFee = saved ? trade.closeFee : liquidated ? 0 : size * trade.exit * TAKER_FEE;
     const pnlClass = trade.realized === undefined ? "" : trade.realized >= 0 ? "is-up" : "is-down opacity-90";
@@ -51,13 +52,13 @@ component TradeRow
       Link.trade-history-asset(to="/perps/$assetId" params={{ assetId: asset.assetId }} search={asset.search})
         AssetGlyph(base={base} coin={asset.assetId} venue={asset.venue} size={24})
         span.asset-index-name
-          strong #{asset.venue === "hyperliquid" ? asset.assetId : base}
+          strong #{base}
           div(className='flex items-center gap-0.5')
             span.pos-side(className={cn(trade.side === "up" ? "is-up text-(--buy)!" : "is-down text-(--sell)!")})
               Icon(name={trade.side as IconName} className='size-4')
             span(className='font-[450] text-[13px]! text-(--text-secondary)') #{trade.leverage}x
           if okx
-            span.sim-muted #{trade.okxMode ? `My OKX · ${trade.okxMode === "demo" ? "Demo" : "Live"}` : "CFX · USD"}
+            span.sim-muted #{trade.okxConnectionId ? "My OKX" : "CFX · USD"}#{trade.okxMode === "demo" ? " · Demo" : trade.okxMode === "live" ? " · Live" : ""}
 
       dl.trade-history-metrics
         div
@@ -168,22 +169,26 @@ component PracticeHistory
     empty
       p.lp-grid-empty No closed practice positions.
 
-props { children }: { children: unknown }
+props { children, initialVenue = "paper" }: { children: unknown; initialVenue?: "paper" | "hyperliquid" }
 setup
   const auth = useConvexAuth();
-  const [venue, setVenue] = useState<Venue>("paper");
+  const [venue, setVenue] = useLinkedState(initialVenue, (): Venue | "hyperliquid" => initialVenue);
 
 .trade-history-tabs-row
   | #{children}
-  if auth.isAuthenticated && !auth.isLoading
-    .lp-toolbar
-      .lp-segmented(role="group" aria-label="Trading account")
-        button.lp-seg(type="button" className={cn(venue === "paper" && "is-active")} aria-pressed={venue === "paper"} onClick={() => setVenue("paper")}) Paper
-        button.lp-seg(type="button" className={cn(venue === "okx" && "is-active")} aria-pressed={venue === "okx"} onClick={() => setVenue("okx")})
-          Icon(name='okx' className='size-5')
+  .lp-toolbar
+    .lp-segmented(role="group" aria-label="Trading account")
+      button.lp-seg(type="button" className={cn(venue === "paper" && "is-active")} aria-pressed={venue === "paper"} onClick={() => setVenue("paper")}) Paper
+      if auth.isAuthenticated && !auth.isLoading
+        button.lp-seg(type="button" aria-label="OKX" className={cn(venue === "okx" && "is-active")} aria-pressed={venue === "okx"} onClick={() => setVenue("okx")})
+          Icon(name='okx' className='size-5' aria-hidden)
+      button.lp-seg(type="button" aria-label="Hyperliquid" className={cn(venue === "hyperliquid" && "is-active")} aria-pressed={venue === "hyperliquid"} onClick={() => setVenue("hyperliquid")})
+        Icon(name="hyperliquid" className="size-6" aria-hidden)
 
-section.trade-history(aria-label="Closed positions")
-  if auth.isLoading
+section.trade-history(aria-label={venue === "hyperliquid" ? "Hyperliquid trade history" : "Closed positions"})
+  if venue === "hyperliquid"
+    HyperliquidTradeHistory
+  elseif auth.isLoading
     p.lp-grid-empty(role="status") Loading trade history…
   elseif auth.isAuthenticated
     if venue === "paper"

@@ -20,7 +20,7 @@ export type HlInterval =
   | '1w'
   | '1M'
 
-/** Public market-data subscriptions (no user address needed). */
+/** Public market and account data subscriptions. */
 export type HlSubscription =
   /** `dex` selects a builder-deployed dex ("xyz"); omitted = main dex. */
   | { type: 'allMids'; dex?: string }
@@ -29,6 +29,7 @@ export type HlSubscription =
   | { type: 'bbo'; coin: string }
   | { type: 'candle'; coin: string; interval: HlInterval }
   | { type: 'activeAssetCtx'; coin: string }
+  | { type: 'allDexsClearinghouseState'; user: string }
 
 export type HlSubscriptionType = HlSubscription['type']
 
@@ -92,6 +93,33 @@ export interface HlWireAssetCtx {
 }
 
 // ─── normalized ─────────────────────────────────────────────
+
+export interface HlOpenPosition {
+  /** Full coin, including the builder DEX prefix when present. */
+  coin: string
+  side: 'up' | 'down'
+  leverage: number
+  size: number
+  entry: number
+  margin: number
+  mark?: number
+  liquidation?: number
+  pnl: number | null
+  roe: number | null
+}
+
+export interface HlTradeFill {
+  id: number
+  coin: string
+  direction: string
+  side: 'buy' | 'sell'
+  price: number
+  size: number
+  time: number
+  fee: number | null
+  feeToken: string
+  closedPnl: number | null
+}
 
 export interface HlBookLevel {
   price: number

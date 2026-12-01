@@ -29,6 +29,7 @@
   --shadow: rgba(0, 0, 0, 0.55);
   --accent: #d7f75b;
   --on-accent: #0a0b0d;
+  --gray: oklch(0.6534 0 0);
 
   --font-ui: 'OKX', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-sans: 'OKX', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;

@@ -1,0 +1,26 @@
+import type { TradeMode } from "@/hooks/useLiveAccount";
+import { Icon } from "@/lib/icons";
+import { cn } from "@/lib/utils";
+
+module
+  interface Props {
+    venue: TradeMode;
+    setVenue: (venue: TradeMode) => void;
+    liveOption?: "Demo" | "Live" | "Hyperliquid";
+    personalLabel?: "My OKX" | "My OKX demo";
+    disabled?: boolean;
+  }
+
+props { venue, setVenue, liveOption, personalLabel, disabled }: Props
+
+.sim-venue(role="radiogroup" aria-label="Trading venue")
+  button.sim-venue-opt(type="button" role="radio" aria-checked={venue === "paper"} className={venue === "paper" && "is-active"} disabled={disabled} onClick={() => setVenue("paper")}) Paper
+  if liveOption
+    button.sim-venue-opt.is-live(type="button" role="radio" aria-label={liveOption === "Hyperliquid" ? "Hyperliquid" : undefined} aria-checked={venue === "live"} className={venue === "live" && "is-active"} disabled={disabled} onClick={() => setVenue("live")})
+      if liveOption === "Hyperliquid"
+        Icon(name="hyperliquid" className="text-[#98fce3]")
+      else
+        | #{liveOption}
+  if personalLabel
+    button(type="button" role="radio" aria-label={personalLabel} aria-checked={venue === "personal"} className={cn("mx-3! opacity-60", "is-live", venue === "personal" && "is-active opacity-100")} disabled={disabled} onClick={() => setVenue("personal")})
+      Icon(name="okx" className={cn("size-6", venue === "personal" && "text-(--text-primary)")})

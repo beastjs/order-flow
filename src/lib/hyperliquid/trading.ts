@@ -1,4 +1,4 @@
-import { ExchangeClient, HttpTransport, InfoClient, TransportError } from '@nktkas/hyperliquid'
+import { ApiRequestError, ExchangeClient, HttpTransport, InfoClient, TransportError } from '@nktkas/hyperliquid'
 import { formatPrice, formatSize } from '@nktkas/hyperliquid/utils'
 import type { AbstractViemJsonRpcAccount } from '@nktkas/hyperliquid/signing'
 import { isAddressEqual, type Address, type WalletClient } from 'viem'
@@ -46,7 +46,17 @@ function writePending(key: string, pending?: PendingOrder) {
 
 export const hasHlTradingSession = (user: Address) => agents.has(user.toLowerCase() as Address)
 
+export class HlAccountNotActivatedError extends Error {
+  constructor() {
+    super('This wallet has no active HyperCore account on mainnet. Use the same wallet to deposit on Hyperliquid, then retry. HYPE held on HyperEVM is separate from your HyperCore trading balance.')
+  }
+}
+
 export async function authorizeHlTrading(user: Address, wallet: WalletClient) {
+  // Only a confirmed missing account should stop the wallet prompt.
+  const account = await info.userRole({ user }).catch(() => null)
+  if (account?.role === 'missing') throw new HlAccountNotActivatedError()
+
   const agent = privateKeyToAccount(generatePrivateKey())
   const assertWallet = async () => {
     const [active] = await wallet.getAddresses()
@@ -63,7 +73,17 @@ export async function authorizeHlTrading(user: Address, wallet: WalletClient) {
     }
   }
   // The agent's key remains in memory and is discarded when the page is reloaded.
-  await new ExchangeClient({ transport, wallet: signer }).approveAgent({ agentAddress: agent.address, agentName: AGENT_NAME })
+  try {
+    await new ExchangeClient({ transport, wallet: signer }).approveAgent({ agentAddress: agent.address, agentName: AGENT_NAME })
+  } catch (error) {
+    if (!(error instanceof ApiRequestError) || !/^Must deposit before performing actions\b/i.test(error.message)) throw error
+
+    const signerAddress = /\bUser:\s*(0x[\da-f]{40})\b/i.exec(error.message)?.[1]
+    if (signerAddress && signerAddress.toLowerCase() !== user.toLowerCase()) {
+      throw new Error('Hyperliquid recovered a different wallet from the signature. Switch your wallet to Arbitrum One, reconnect it, and retry.', { cause: error })
+    }
+    throw new Error('Hyperliquid rejected this wallet’s approval. Check the connected address and its account on Hyperliquid mainnet, then retry.', { cause: error })
+  }
   agents.set(user.toLowerCase() as Address, new ExchangeClient({ transport, wallet: agent }))
 }
 

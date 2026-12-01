@@ -9,7 +9,9 @@ import OkxPositions from "@/components/app/OkxPositions.btsx";
 import TradeHistory from "@/components/app/TradeHistory.btsx";
 import type { PerpsTab } from "@/router";
 import { useOpenPositions } from "@/hooks/usePaperAccount";
-import { usePersonalPositions } from "@/hooks/useLiveAccount";
+import { useHlOpenPositions } from "@/hooks/useHlOpenPositions";
+import { useWallet } from "@/wallet/context.btsx";
+import { useOkxPositions } from "@/hooks/useLiveAccount";
 import AssetIndex from "@/components/app/AssetIndex.btsx";
 import { useOkxTickerSnapshot } from "@/hooks/useOkx";
 import { useHlPerps } from "@/hooks/useHyperliquid";
@@ -83,18 +85,33 @@ setup
   const tab = search.tab ?? "markets";
   // Toolbar state lives in the URL: ?venue=&cat=&sort=&q= (defaults omitted).
   const [params, setParams] = useQueryStates(perpsParams);
+  const pendingParams = useRef(new Set<Promise<URLSearchParams>>());
+  const trackParams = (update: Promise<URLSearchParams>) => {
+    const pending = pendingParams.current;
+    if (pending.has(update)) return;
+    pending.add(update);
+    const settled = () => { pending.delete(update); };
+    void update.then(settled, settled);
+  };
+  // Finish replacing the list URL before a market card pushes the asset URL.
+  const waitForParams = () => {
+    const pending = pendingParams.current;
+    return pending.size ? Promise.allSettled(pending) : undefined;
+  };
   const venue: MarketVenue = params.venue;
   const sort = params.sort;
   const query = params.q;
   const isHl = venue === "hyperliquid";
   const hlPerps = useHlPerps(isHl);
-  const openCount = useOpenPositions().rows.length + usePersonalPositions().rows.length;
+  const okxPositions = useOkxPositions();
+  const hlPositions = useHlOpenPositions(useWallet());
+  const openCount = useOpenPositions().rows.length + okxPositions.rows.length + hlPositions.rows.length;
   const [perps, setPerps] = useState<OkxPerpInstrument[]>([]);
   const [error, setError] = useState<string | null>(null);
   // A new venue is a new page of results: push it. Category, sort and search carry over.
-  const chooseVenue = (v: MarketVenue) => void setParams({ venue: v }, { history: "push" });
-  const chooseFilter = (f: Filter) => void setParams({ cat: f }, { history: "replace" });
-  const chooseSort = (s: Sort) => void setParams({ sort: s }, { history: "replace" });
+  const chooseVenue = (v: MarketVenue) => trackParams(setParams({ venue: v }, { history: "push" }));
+  const chooseFilter = (f: Filter) => trackParams(setParams({ cat: f }, { history: "replace" }));
+  const chooseSort = (s: Sort) => trackParams(setParams({ sort: s }, { history: "replace" }));
   // Typing updates the input at once; the URL catches up 300ms after the last key.
   // "/" focuses the search from anywhere on the page (unless you're already typing somewhere).
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -113,7 +130,7 @@ setup
     return () => window.removeEventListener("keydown", onKey);
   }, []);
   const typeQuery = (q: string) =>
-    void setParams({ q }, { history: "replace", limitUrlUpdates: q ? debounce(300) : undefined });
+    trackParams(setParams({ q }, { history: "replace", limitUrlUpdates: q ? debounce(300) : undefined }));
   const snapshot = useOkxTickerSnapshot();
 
   useEffect(() => {
@@ -193,10 +210,10 @@ setup
 
   if tab === "positions"
     fragment
-      OpenPositions
-      OkxPositions
+      OkxPositions({...okxPositions})
+      OpenPositions(hyperliquid={hlPositions})
   elseif tab === "history"
-    TradeHistory
+    TradeHistory(initialVenue={isHl ? "hyperliquid" : "paper"})
       PerpsTabs(tab={tab} venue={venue} marketCount={counts.all} openCount={openCount})
   else
     section(className='portrait:px-0!')
@@ -261,7 +278,7 @@ setup
       else
         section.lp-asset-grid(className='portrait:px-4! portrait:mx-auto!')
           each m in visible key `${venue}:${m.item.instId}`
-            AssetIndex(item={m.item} initial={m.initial})
+            AssetIndex(item={m.item} initial={m.initial} waitForSearch={waitForParams})
           empty
             p.lp-grid-empty #{markets.length ? "No markets match your search." : "Loading markets…"}
 

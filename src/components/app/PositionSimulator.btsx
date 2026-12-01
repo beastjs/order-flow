@@ -1,41 +1,44 @@
 import { useEffect, useRef, useState } from "octane";
 import type { OkxTicker } from "@/lib/okx";
-import { MAINT_MARGIN, TAKER_FEE, estimateClosePnl, liquidationPrice, metrics, openPosition, type PaperSide } from "@/lib/paper/math";
+import { MAINT_MARGIN, TAKER_FEE, estimateNetClosePnl, liquidationPrice, metrics, openPosition, type PaperSide } from "@/lib/paper/math";
 import { maxMargin, usePaperAccount, type SimResult } from "@/hooks/usePaperAccount";
-import { useLiveAccount, useOkxConnection } from "@/hooks/useLiveAccount";
-import { fmtPct, fmtPrice, fmtSize } from "./assetFormat";
+import type { LiveAccount, TradeMode, useOkxConnection } from "@/hooks/useLiveAccount";
+import { useOkxPositionFunding } from "@/hooks/useOkxPositionFunding";
+import { usePaperQuotes } from "@/hooks/usePaperQuotes";
+import { fmtPct, fmtPrice, fmtSize, fmtUsd as usd } from "./assetFormat";
 import { cn } from "@/lib/utils";
 import PositionOrderControls from "./PositionOrderControls.btsx";
+import PositionTicketSummary from "./PositionTicketSummary.btsx";
+import TradingVenueTabs from "./TradingVenueTabs.btsx";
 import PositionExitModal from "./PositionExitModal.btsx";
 import OkxConnectionModal from "./OkxConnectionModal.btsx";
 import { useFirebaseUser } from "@/lib/firebase/auth";
-import {Icon} from "@/lib/icons";
 
-module
-  // Round first so a value like −0.001 prints "$0.00", not "−$0.00".
-  const usd = (v: number | null | undefined, signed = false) => {
-    if (v === null || v === undefined || !Number.isFinite(v)) return "—"
-    const cents = Math.round(v * 100) / 100
-    return `${signed && cents > 0 ? "+" : cents < 0 ? "−" : ""}$${Math.abs(cents).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-  }
-
-props { instId, base, tickSz, maxLeverage, ticker, markPx, hyperliquidQuote, startPersonal = false }: { instId: string; base: string; tickSz?: number; maxLeverage: number; ticker?: OkxTicker | null; markPx?: number; hyperliquidQuote?: { bid?: number; ask?: number }; startPersonal?: boolean }
+props { instId, base, tickSz, maxLeverage, ticker, markPx, hyperliquidQuote, venue, setVenue, liveAcct, okxConnection }: { instId: string; base: string; tickSz?: number; maxLeverage: number; ticker?: OkxTicker | null; markPx?: number; hyperliquidQuote?: { bid?: number; ask?: number }; venue: TradeMode; setVenue: (mode: TradeMode) => void; liveAcct: LiveAccount; okxConnection: ReturnType<typeof useOkxConnection> }
 setup
   const account = usePaperAccount(instId);
   const { user } = useFirebaseUser();
-  const { data: okxStatus, error: connectionError } = useOkxConnection();
+  const { data: okxStatus, error: connectionError } = okxConnection;
   const connection = user ? okxStatus?.connection : null;
   const canPersonal = !hyperliquidQuote && Boolean(user && (okxStatus?.enabled || connection));
-  const [venue, setVenue] = useState<"paper" | "live" | "personal">(startPersonal ? "personal" : "paper");
   const isPersonal = venue === "personal";
   const isLive = venue !== "paper";
-  const liveAcct = useLiveAccount(instId, venue, connection?.revision);
   const liveCfg = liveAcct.config;
   const canLive = !hyperliquidQuote && Boolean(liveCfg?.canTrade);
   const tradeMode = isPersonal ? connection?.mode : liveCfg?.mode;
+  const okxTitle = tradeMode === "demo" ? "OKX Demo Trading" : tradeMode === "live" ? "OKX Live Trading" : "OKX Trading";
+  const liveOption = hyperliquidQuote ? "Hyperliquid" : canLive || venue === "live" ? (liveCfg?.mode === "demo" ? "Demo" : "Live") : undefined;
+  const personalLabel = canPersonal || isPersonal ? (connection?.mode === "demo" ? "My OKX demo" : "My OKX") : undefined;
   const [okxUser, setOkxUser] = useState<string | null>(null);
   const manageOkx = () => setOkxUser(user?.uid ?? null);
   const position = isLive ? liveAcct.position : account.position;
+  const personalPosition = isPersonal ? liveAcct.position : null;
+  const fundingFor = useOkxPositionFunding(
+    personalPosition ? connection?.revision : undefined,
+    personalPosition ? `${instId}:${personalPosition.openedAt}:${personalPosition.contractsSz}` : "",
+  );
+  const funding = personalPosition ? fundingFor(personalPosition) : undefined;
+  const closeQuote = usePaperQuotes(position ? [instId] : [], 500)(instId);
   const effMaxLeverage = isLive ? Math.max(1, Math.min(maxLeverage, liveCfg?.maxLeverage ?? 1)) : maxLeverage;
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const [exitTargetKey, setExitTargetKey] = useState<string | null>(null);
@@ -87,7 +90,8 @@ setup
   const entryEst = entryFor(side);
   const preview = margin > 0 && entryEst ? openPosition(instId, side, margin, leverage, entryEst) : null;
   const live = position && mark ? metrics(position, mark) : null;
-  const closePnl = position && live ? estimateClosePnl(position, live.pnl, exitFor(position.side)) : null;
+  const closePnl = position ? estimateNetClosePnl(position, closeQuote, venue, funding) : null;
+  const closeRoe = closePnl !== null && position && position.margin > 0 ? (closePnl / position.margin) * 100 : undefined;
   const confirmationKey = JSON.stringify([venue, connection?.revision, side, margin, leverage]);
   const confirming = confirmation === confirmationKey;
 
@@ -128,7 +132,7 @@ setup
     run("close", async () => {
       const { result, error: err, closedExternally: external } = isLive
         ? await liveAcct.close()
-        : { ...await account.close(quote), closedExternally: false };
+        : { ...await account.close({ bid: closeQuote.bid || quote.bid, ask: closeQuote.ask || quote.ask }), closedExternally: false };
       if (result) setLastFill(result);
       setClosedExternally(Boolean(external));
       return err;
@@ -159,39 +163,37 @@ setup
 section.sim#content(data-side={position?.side ?? side} data-mode={isLive ? "live" : account.mode})
   header.sim-head(className="flex-wrap gap-y-1")
     div(className='flex items-center justify-center gap-4')
-      h2 #{hyperliquidQuote ? "Paper on Hyperliquid" : isPersonal ? "Trade with My OKX" : isLive ? "Trade on OKX" : "Simulation"}
-      if (canLive || canPersonal) && !isLive && account.mode === "cloud"
-        button.sim-reset-inline(type="button" disabled={busy !== null} onClick={reset} title="Restore the $10,000 paper balance") Reset
-    if canLive || canPersonal || isLive
-      .sim-venue(role="radiogroup" aria-label="Trading venue")
-        button(type="button" role="radio" aria-checked={!isLive} className={cn("sim-venue-opt", !isLive && "is-active")} disabled={busy !== null} onClick={() => setVenue("paper")}) Paper
-        if canLive || venue === "live"
-          button(type="button" role="radio" aria-checked={venue === "live"} className={cn("sim-venue-opt is-live", venue === "live" && "is-active")} disabled={busy !== null} onClick={() => setVenue("live")}) Live
-        if canPersonal || isPersonal
-          button(type="button" role="radio" aria-checked={isPersonal} className={cn('mx-3! opacity-60', "is-live", isPersonal && "is-active opacity-100")} disabled={busy !== null} onClick={() => setVenue("personal")})
-            Icon(name='okx' className={cn('size-6', {' text-(--text-primary)': isPersonal})})
+      h2 #{hyperliquidQuote ? "Paper on Hyperliquid" : isLive ? okxTitle : "Simulation"}
+      if hyperliquidQuote || ((canLive || canPersonal) && !isLive && account.mode === "cloud")
+        button.sim-reset-inline(type="button" disabled={busy !== null} onClick={reset} title="Restore the $10,000 paper balance") #{hyperliquidQuote ? "Reset balance" : "Reset"}
+    if liveOption || personalLabel
+      TradingVenueTabs(venue={venue} setVenue={setVenue} liveOption={liveOption} personalLabel={personalLabel} disabled={busy !== null})
     else
       span.sim-balance
         span.sim-mode-dot
         button.sim-link(type="button" disabled={busy !== null} onClick={reset} title="Restore the $10,000 paper balance") Reset balance
-  p(className={cn("sim-mode", (account.mode === "cloud" || isLive) && "is-cloud", isLive && "is-live")})
-    if isPersonal && connection
-      | #{tradeMode === "demo" ? "OKX demo · simulated USDT" : "OKX live · real USDT"} · key ending in #{connection.keySuffix}
-    elseif venue === "live"
-      | #{liveCfg?.mode === "demo" ? "OKX demo trading · simulated funds on OKX · your USD balance" : "LIVE on OKX · real funds · your USD balance"}
-    elseif hyperliquidQuote
-      | Simulated funds · Hyperliquid order book
-    // else
-    //   | #{account.mode === "cloud" ? "Saved to your account · priced by the server" : account.loading ? "Checking your account…" : "Practice mode · sign in to save positions"}
+  if account.mode === "cloud" || isLive
+    p(className={cn("sim-mode", (account.mode === "cloud" || isLive) && "is-cloud", isLive && "is-live")})
+      if isPersonal && connection
+        span(className='space-x-3!')
+          // span(className='text-(--text-primary)') #{tradeMode === "demo" ? "OKX Demo Trading" : "OKX Live Trading"}
+          // span ·
+          if available !== null
+            span(className='text-(--text-secondary)') #{isPersonal ? `${available.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT` : usd(available)}
+          span ·
+          span Key ending in #{connection.keySuffix}
+      elseif venue === "live"
+        | #{liveCfg?.mode === "demo" ? "OKX demo trading · simulated funds on OKX · your USD balance" : "LIVE on OKX · real funds · your USD balance"}
+      elseif hyperliquidQuote
+        | Simulated funds · Hyperliquid order book
+      // else
+      //   | #{account.mode === "cloud" ? "Saved to your account · priced by the server" : account.loading ? "Checking your account…" : "Practice mode · sign in to save positions"}
 
   if isPersonal && connection
-    fragment
-      .sim-confirm-actions
-        button.sim-chip(type="button" aria-haspopup="dialog" disabled={busy !== null} onClick={manageOkx}) Manage key
-        if !position && openAllowed
-          button.sim-chip(type="button" disabled={busy !== null || inFlight || loading} onClick={liveAcct.refreshBalance}) Refresh balance
-      if available !== null && !position
-        p.sim-mode #{available.toLocaleString("en-US", { maximumFractionDigits: 2 })} USDT available on OKX
+    .sim-confirm-actions
+      button.sim-chip(type="button" aria-haspopup="dialog" disabled={busy !== null} onClick={manageOkx}) Manage Connection
+      if openAllowed
+        button.sim-chip(type="button" disabled={busy !== null || inFlight || loading} onClick={liveAcct.refreshBalance}) Refresh balance
 
   if isPersonal && !connection
     if !user
@@ -212,33 +214,12 @@ section.sim#content(data-side={position?.side ?? side} data-mode={isLive ? "live
     .sim-loading Placing your order on OKX…
   elseif position
     .sim-open
-      .sim-open-top
-        span(className={cn("sim-badge", position.side === "up" ? "is-up" : "is-down")})
-          span(className={cn('text-[14px]!', {'relative! -bottom-0.25!': position.side !== 'up'})}) #{position.side === "up" ? "↑" : "↓"}
-          span(className='px-1!') #{position.side === "up" ? "Up" : "Down"}
-          span(className='font-[700] ps-2!')
-            | #{position.leverage}
-            span(className='font-[450]') X
-        span.sim-muted #{fmtSize(position.size)} #{base} · #{usd(position.margin)} margin
-      .sim-pnl
-        strong(className={closePnl === null ? undefined : closePnl >= 0 ? "is-up" : "is-down"}) #{usd(closePnl, true)}
-      dl.sim-rows(className='flex-1! h-full flex flex-col')
-        .sim-row
-          dt ROE
-          dd(className={live ? (live.roe >= 0 ? "is-up" : "is-down") : undefined}) #{fmtPct(live?.roe, 1)}
-        .sim-row
-          dt Entry
-          dd #{fmtPrice(position.entry, tickSz)}
-        .sim-row
-          dt Mark
-          dd #{fmtPrice(mark, tickSz)}
-        if !isPersonal
-          .sim-row
-            dt Liq. price (est.)
-            dd.is-down #{fmtPrice(liquidationPrice(position), tickSz)}
-        // .sim-row
-        //   dt Notional
-        //   dd #{usd(live.notional)}
+      PositionTicketSummary(
+        ~ base={base} side={position.side} leverage={position.leverage} size={position.size} margin={position.margin}
+        ~ entry={position.entry} mark={mark} tickSz={tickSz} roe={closeRoe}
+        ~ pnl={closePnl} pnlLabel="Net PnL (est.)" pnlTitle={isPersonal && funding === undefined ? "OKX funding unavailable for this estimate" : "Estimated net PnL at the current bid or ask"}
+        ~ liquidation={isPersonal ? undefined : liquidationPrice(position)} liquidationLabel={isPersonal ? undefined : "Liq. price (est.)"}
+        ~ )
       if paperPositionKey
         fragment
           button.sim-chip(

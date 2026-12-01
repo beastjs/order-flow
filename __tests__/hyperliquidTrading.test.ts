@@ -1,18 +1,10 @@
 import { expect, it, spyOn } from "bun:test";
 import { createWalletClient, custom } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { authorizeHlTrading, checkHlOrder, hasPendingHlOrder, hlIocLimit, reviewHlOrder, submitHlOrder } from "@/lib/hyperliquid/trading";
+import { authorizeHlTrading, checkHlOrder, hasHlTradingSession, hasPendingHlOrder, HlAccountNotActivatedError, hlIocLimit, reviewHlOrder, submitHlOrder } from "@/lib/hyperliquid/trading";
 
-it("rounds IOC price limits toward the quoted price at Hyperliquid ticks", () => {
-  expect(hlIocLimit(1234.5, true, 3)).toBe("1240.6");
-  expect(hlIocLimit(1234.5, false, 3)).toBe("1228.4");
-  expect(hlIocLimit(123456.0, true, 5)).toBe("124073");
-  expect(hlIocLimit(0.001, false, 3)).toBe("0.001");
-});
-
-it("authorizes an agent, submits the reviewed builder order, and reconciles a timed-out reduce-only close", async () => {
-  const owner = privateKeyToAccount(generatePrivateKey());
-  const wallet = createWalletClient({
+function injectedWallet(owner: ReturnType<typeof privateKeyToAccount>) {
+  return createWalletClient({
     account: owner.address,
     transport: custom({
       async request({ method, params }) {
@@ -23,6 +15,53 @@ it("authorizes an agent, submits the reviewed builder order, and reconciles a ti
       },
     }),
   });
+}
+
+it("rounds IOC price limits toward the quoted price at Hyperliquid ticks", () => {
+  expect(hlIocLimit(1234.5, true, 3)).toBe("1240.6");
+  expect(hlIocLimit(1234.5, false, 3)).toBe("1228.4");
+  expect(hlIocLimit(123456.0, true, 5)).toBe("124073");
+  expect(hlIocLimit(0.001, false, 3)).toBe("0.001");
+});
+
+it("checks HyperCore activation before asking for an approval signature", async () => {
+  const owner = privateKeyToAccount(generatePrivateKey());
+  const wallet = injectedWallet(owner);
+  const signMock = spyOn(wallet, "signTypedData");
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    expect(String(input)).toBe("https://api.hyperliquid.xyz/info");
+    expect(JSON.parse(String(init?.body))).toEqual({ type: "userRole", user: owner.address.toLowerCase() });
+    return Response.json({ role: "missing" });
+  });
+  try {
+    await expect(authorizeHlTrading(owner.address, wallet)).rejects.toBeInstanceOf(HlAccountNotActivatedError);
+    expect(signMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(hasHlTradingSession(owner.address)).toBe(false);
+  } finally {
+    fetchMock.mockRestore();
+    signMock.mockRestore();
+  }
+});
+
+it("identifies a signer mismatch in Hyperliquid's deposit error", async () => {
+  const owner = privateKeyToAccount(generatePrivateKey());
+  const other = privateKeyToAccount(generatePrivateKey());
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    if (String(input).endsWith("/info")) return Response.json({ role: "user" });
+    return Response.json({ status: "err", response: `Must deposit before performing actions. User: ${other.address}` });
+  });
+  try {
+    await expect(authorizeHlTrading(owner.address, injectedWallet(owner))).rejects.toThrow(/recovered a different wallet/);
+    expect(hasHlTradingSession(owner.address)).toBe(false);
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
+it("authorizes an agent, submits the reviewed builder order, and reconciles a timed-out reduce-only close", async () => {
+  const owner = privateKeyToAccount(generatePrivateKey());
+  const wallet = injectedWallet(owner);
   const coin = "xyz:XYZ100";
   const actions: Record<string, unknown>[] = [];
   let size = "";
@@ -36,6 +75,7 @@ it("authorizes an agent, submits the reviewed builder order, and reconciles a ti
       return Response.json({ status: "ok", response: { type: "order", data: { statuses: [{ filled: { oid: 4, avgPx: "101", totalSz: "0.5" } }] } } });
     }
     switch (body.type) {
+      case "userRole": return Response.json({ role: "user" });
       case "perpDexs": return Response.json([null, { name: "abc" }, { name: "xyz" }]);
       case "meta": return Response.json({ universe: [{ name: "xyz:OTHER" }, { name: coin, szDecimals: 2 }] });
       case "l2Book": return Response.json({ coin, time: Date.now(), levels: [[{ px: "100" }], [{ px: "101" }]] });

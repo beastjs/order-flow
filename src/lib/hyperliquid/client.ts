@@ -24,6 +24,7 @@ export type ErrorHandler = (error: { msg: string }) => void
 
 /** Stable key for a subscription. Must match `frameKey` for its pushes. */
 export function subKey(sub: HlSubscription): string {
+  if (sub.type === 'allDexsClearinghouseState') return `${sub.type}|${sub.user.toLowerCase()}|`
   const s = sub as { type: string; coin?: string; dex?: string; interval?: string }
   return `${s.type}|${s.coin ?? s.dex ?? ''}|${s.interval ?? ''}`
 }
@@ -45,6 +46,8 @@ export function frameKey(frame: HlFrame<any>): string | null {
       return Array.isArray(d) && d.length ? `trades|${d[0].coin}|` : null
     case 'candle':
       return `candle|${d?.s ?? ''}|${d?.i ?? ''}`
+    case 'allDexsClearinghouseState':
+      return typeof d?.user === 'string' ? `allDexsClearinghouseState|${d.user.toLowerCase()}|` : null
     default:
       return null
   }
@@ -53,6 +56,7 @@ export function frameKey(frame: HlFrame<any>): string | null {
 interface Subscription {
   sub: HlSubscription
   handlers: Set<FrameHandler>
+  snapshot?: unknown
 }
 
 type WebSocketCtor = new (url: string) => WebSocket
@@ -102,6 +106,7 @@ export class HlStream {
     entry.handlers.add(handler as FrameHandler)
     this.cancelIdleClose()
     this.ensureConnected()
+    if (entry.snapshot !== undefined) handler(entry.snapshot as T)
 
     let active = true
     return () => {
@@ -158,6 +163,7 @@ export class HlStream {
     const key = frameKey(frame)
     const entry = key ? this.subs.get(key) : undefined
     if (!entry) return
+    if (entry.sub.type === 'allDexsClearinghouseState') entry.snapshot = frame.data
     for (const handler of entry.handlers) {
       try {
         handler(frame.data)

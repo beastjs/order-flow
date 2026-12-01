@@ -86,20 +86,20 @@ export interface AssetView {
 }
 
 export function useOkxAssetView(instId: string | null, range: RangeKey): AssetView {
-  const [inst, setInst] = useState<OkxPerpInstrument | null | undefined>(undefined)
+  const [listing, setListing] = useState<{ instId: string; instrument: OkxPerpInstrument | null }>()
+  const inst = listing?.instId === instId ? listing.instrument : undefined
   useEffect(() => {
     if (!instId) return
     let alive = true
-    setInst(undefined)
     fetchPerps()
-      .then((all) => alive && setInst(all.find((p) => p.instId === instId) ?? null))
-      .catch(() => alive && setInst(null))
+      .then((all) => alive && setListing({ instId, instrument: all.find((p) => p.instId === instId) ?? null }))
+      .catch(() => alive && setListing({ instId, instrument: null }))
     return () => {
       alive = false
     }
   }, [instId])
 
-  const live = instId && inst ? instId : null
+  const live = inst?.instId ?? null
   const ticker = useOkxTicker(live, 250)
   const mark = useOkxMarkPrice(live)
   const index = useOkxIndexTicker(live ? toIndexId(live) : null)

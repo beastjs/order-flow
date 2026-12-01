@@ -1,0 +1,97 @@
+import { useEffect, useState } from "octane";
+import { Link } from "@octanejs/tanstack-router";
+import { useWallet } from "@/wallet/context.btsx";
+import WalletModal from "@/components/head/WalletModal.btsx";
+import { fetchHlTradeHistory, splitHlCoin, type HlTradeFill } from "@/lib/hyperliquid";
+import { AssetGlyph } from "./AssetIndex.btsx";
+import { fmtPrice, fmtSize, fmtUsd } from "./assetFormat";
+
+module
+  const PAGE_SIZE = 20;
+  const dateTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+  const feeFormat = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
+
+component FillRow
+  props { fill }: { fill: HlTradeFill }
+  setup const { base } = splitHlCoin(fill.coin);
+  article.asset-index.trade-history-card
+    header.trade-history-overview
+      Link.trade-history-asset(to="/perps/$assetId" params={{ assetId: fill.coin }} search={{ venue: "hyperliquid", trade: "live" }})
+        AssetGlyph(base={base} coin={fill.coin} venue="hyperliquid" size={24})
+        span.asset-index-name
+          strong #{base}
+          span.pos-side(className={fill.side === "buy" ? "is-up" : "is-down"}) #{fill.direction || (fill.side === "buy" ? "Buy" : "Sell")}
+      dl.trade-history-metrics
+        div
+          dt Fill price
+          dd #{fmtPrice(fill.price)}
+        div
+          dt Size
+          dd #{fmtSize(fill.size)} #{base}
+        div
+          dt Fee
+          dd #{fill.fee === null ? "—" : `${feeFormat.format(fill.fee)} ${fill.feeToken}`}
+        div
+          dt Filled
+          dd
+            time(dateTime={new Date(fill.time).toISOString()}) #{dateTime.format(fill.time)}
+      if fill.closedPnl !== null
+        .trade-history-result
+          span.trade-history-label Closed PnL
+          strong(className={fill.closedPnl >= 0 ? "is-up" : "is-down"}) #{fmtUsd(fill.closedPnl, true)}
+
+component WalletHistory
+  props { address }: { address: string }
+  setup
+    const [trades, setTrades] = useState<HlTradeFill[] | null>(null);
+    const [error, setError] = useState(false);
+    const [request, setRequest] = useState(0);
+    const [page, setPage] = useState(0);
+    const start = page * PAGE_SIZE;
+    const refresh = () => {
+      setError(false);
+      setTrades(null);
+      setPage(0);
+      setRequest((version) => version + 1);
+    };
+    useEffect(() => {
+      const controller = new AbortController();
+      void fetchHlTradeHistory(address, controller.signal).then(
+        (fills) => { if (!controller.signal.aborted) setTrades(fills); },
+        () => { if (!controller.signal.aborted) setError(true); },
+      );
+      return () => controller.abort();
+    }, [address, request]);
+  if error
+    p.sim-error(role="alert") Could not load Hyperliquid trade history.
+  elseif !trades
+    p.lp-grid-empty(role="status") Loading Hyperliquid trades…
+  else
+    .lp-asset-grid.trade-history-grid
+      each fill in trades.slice(start, start + PAGE_SIZE) key fill.id
+        FillRow(fill={fill})
+      empty
+        p.lp-grid-empty No recent Hyperliquid perpetual fills.
+  nav.trade-history-controls(aria-label="Hyperliquid history controls")
+    if page > 0
+      button.lp-btn.lp-btn-ghost(type="button" onClick={() => setPage((index) => index - 1)}) Newer trades
+    if trades && start + PAGE_SIZE < trades.length
+      button.lp-btn.lp-btn-ghost(type="button" onClick={() => setPage((index) => index + 1)}) Older trades
+    button.lp-btn.lp-btn-ghost(type="button" disabled={!trades && !error} onClick={refresh}) #{error ? "Retry" : "Refresh"}
+
+setup
+  const wallet = useWallet();
+  const address = wallet.isConnected && wallet.accountType === "json-rpc" ? wallet.address?.toLowerCase() : undefined;
+  const [walletModal, setWalletModal] = useState(false);
+  useEffect(() => {
+    if (address) setWalletModal(false);
+  }, [address]);
+
+if address
+  each user in [address] key user
+    WalletHistory(address={user})
+else
+  fragment
+    .trade-history-controls
+      button.lp-btn.lp-btn-ghost(type="button" onClick={() => setWalletModal(true)}) Connect wallet to view Hyperliquid trades
+    WalletModal(open={walletModal} onClose={() => setWalletModal(false)})

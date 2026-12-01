@@ -110,7 +110,7 @@ setup
       }
       if (hl.status === "fulfilled") {
         for (const { meta } of hl.value) {
-          if (!meta.isDelisted) eligible.push({ instId: hlPaperId(meta.name), label: `${meta.name} · Hyperliquid`, maxLeverage: meta.maxLeverage });
+          if (!meta.isDelisted) eligible.push({ instId: hlPaperId(meta.name), label: `${meta.base} · Hyperliquid${meta.dex ? ` (${meta.dex})` : ""}`, maxLeverage: meta.maxLeverage });
         }
       }
       eligible.sort((a, b) => a.label.localeCompare(b.label));
@@ -144,7 +144,7 @@ dialog.pos-exit-dialog(ref={dialog} aria-labelledby={title} onCancel={(event) =>
         strong Asset
       select.sim-input(className="w-full min-w-0 text-(--text-primary)" value={values.instId} disabled={busy || loading} onChange={(event) => selectInstrument(event.currentTarget.value)})
         if !selected
-          option(value={values.instId}) #{paperAsset(values.instId).assetId}
+          option(value={values.instId}) #{paperAsset(values.instId).base}
         each instrument in instruments key instrument.instId
           option(value={instrument.instId}) #{instrument.label}
     PositionOrderControls(

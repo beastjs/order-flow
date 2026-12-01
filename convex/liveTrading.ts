@@ -167,6 +167,20 @@ export const personalPositions = query({
   },
 });
 
+/** Open and pending positions on both the platform and connected OKX accounts. */
+export const openPositions = query({
+  args: {},
+  returns: v.array(schema.doc("livePositions")),
+  handler: async (ctx) => {
+    const user = await currentUser(ctx);
+    if (!user) return [];
+    const rows = await Promise.all(OPEN_STATUSES.map((status) => ctx.db.query("livePositions")
+      .withIndex("by_userId_and_status", (q) => q.eq("userId", user._id).eq("status", status))
+      .order("desc").take(50)));
+    return rows.flat().sort((a, b) => b._creationTime - a._creationTime);
+  },
+});
+
 /** The caller's live positions with a given status, newest first. */
 export const listMine = query({
   args: { status: livePositionStatus, paginationOpts: paginationOptsValidator },
@@ -249,7 +263,8 @@ export const reserveOpen = internalMutation({
 
     const positionId = await ctx.db.insert("livePositions", {
       userId: user._id,
-      ...(connection ? { okxConnectionId: connection._id, okxMode: connection.mode } : {}),
+      okxConnectionId: connection?._id,
+      okxMode: connection?.mode ?? cfg.mode ?? undefined,
       instId: a.instId,
       base: a.base,
       category: a.category,
@@ -437,7 +452,7 @@ async function applyOpenFill(ctx: MutationCtx, order: Doc<"liveOrders">, filledS
   await ctx.db.insert("activity", {
     userId: order.userId,
     kind: "live_position_opened",
-    message: `Opened ${p.okxMode ? `My OKX ${p.okxMode}` : "LIVE"} ${p.side === "up" ? "Up" : "Down"} ${p.leverage}× ${p.base} at ${avgPx}`,
+    message: `Opened ${p.okxConnectionId ? `My OKX ${p.okxMode}` : p.okxMode === "demo" ? "OKX demo" : "LIVE"} ${p.side === "up" ? "Up" : "Down"} ${p.leverage}× ${p.base} at ${avgPx}`,
     instId: p.instId,
     ...(funds ? { amount: -(margin + cost), balanceAfter } : {}),
   });
@@ -492,7 +507,7 @@ async function applyCloseFill(ctx: MutationCtx, order: Doc<"liveOrders">, filled
   await ctx.db.insert("activity", {
     userId: p.userId,
     kind: liquidated ? "live_position_liquidated" : "live_position_closed",
-    message: `${liquidated ? "Liquidated" : "Closed"} ${p.okxMode ? `My OKX ${p.okxMode}` : "LIVE"} ${p.side === "up" ? "Up" : "Down"} ${p.leverage}× ${p.base} at ${avgPx} · ${usd(realized)}`,
+    message: `${liquidated ? "Liquidated" : "Closed"} ${p.okxConnectionId ? `My OKX ${p.okxMode}` : p.okxMode === "demo" ? "OKX demo" : "LIVE"} ${p.side === "up" ? "Up" : "Down"} ${p.leverage}× ${p.base} at ${avgPx} · ${usd(realized)}`,
     instId: p.instId,
     ...(partiallyClosed && { partiallyClosed: true as const }),
     ...(funds ? { amount: credit, balanceAfter } : {}),

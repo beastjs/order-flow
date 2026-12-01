@@ -117,17 +117,14 @@ export function openPosition(
 }
 
 /** Unrealized PnL at `price`, before fees. */
-export function unrealizedPnl(p: PaperPosition, price: number): number {
+export function unrealizedPnl(p: Pick<PaperPosition, 'side' | 'entry' | 'size'>, price: number): number {
   return dir(p.side) * (price - p.entry) * p.size
 }
 
-/** Mark-price PnL after the opening fee and estimated fee at the exit quote. */
-export function estimateClosePnl(p: PaperPosition, markPnl: number, exit?: number): number {
-  return markPnl - p.openFee - p.size * (exit ?? 0) * TAKER_FEE
-}
+type ClosePnlPosition = Pick<PaperPosition, 'side' | 'entry' | 'size' | 'openFee' | 'margin'>
 
-export function netPnlAtExit(p: PaperPosition, exit: number): number {
-  return estimateClosePnl(p, unrealizedPnl(p, exit), exit)
+export function netPnlAtExit(p: ClosePnlPosition, exit: number, takerFee = TAKER_FEE): number {
+  return unrealizedPnl(p, exit) - p.openFee - p.size * exit * takerFee
 }
 
 /** Invert the fee-inclusive exit PnL for either direction. */
@@ -189,6 +186,26 @@ function isPrice(price: number | undefined): price is number {
   return price !== undefined && Number.isFinite(price) && price > 0
 }
 
+/** Net close estimate at the executable side of the book. */
+export function estimateNetClosePnl(
+  position: ClosePnlPosition,
+  quote: ExitQuote,
+  venue: 'paper' | 'live' | 'personal',
+  funding = 0,
+): number | null {
+  const floor = -(position.margin + position.openFee)
+  if (venue === 'paper' && isPrice(quote.mark) && isLiquidated(position, quote.mark)) return floor
+
+  const exit = position.side === 'up' ? quote.bid : quote.ask
+  if (!isPrice(exit)) return null
+  // OKX entries and exits use market orders. Use the recorded entry's effective
+  // taker rate to estimate the next fill's fee.
+  const takerFee = venue === 'paper' ? TAKER_FEE : position.openFee / (position.entry * position.size)
+  const pnl = netPnlAtExit(position, exit, takerFee)
+  if (!Number.isFinite(pnl)) return null
+  return venue === 'personal' ? pnl + funding : Math.max(pnl, floor)
+}
+
 /** Price the entire basket using executable sides and the same fees and loss cap as settlement. */
 export function priceTotalExit<P extends PaperPosition>(positions: Iterable<P>, getQuote: (instId: string) => ExitQuote | undefined) {
   const exits: { position: P; exit: number; liquidated: boolean }[] = []
@@ -206,13 +223,13 @@ export function priceTotalExit<P extends PaperPosition>(positions: Iterable<P>, 
 }
 
 /** Estimated liquidation price: equity falls to maintenance margin. */
-export function liquidationPrice(p: PaperPosition): number {
+export function liquidationPrice(p: Pick<PaperPosition, 'side' | 'entry' | 'size' | 'margin' | 'openFee'>): number {
   const equity0 = p.margin - p.openFee
   if (p.side === 'up') return Math.max(0, (p.entry * p.size - equity0) / (p.size * (1 - MAINT_MARGIN)))
   return (equity0 + p.entry * p.size) / (p.size * (1 + MAINT_MARGIN))
 }
 
-export function isLiquidated(p: PaperPosition, mark: number): boolean {
+export function isLiquidated(p: ClosePnlPosition, mark: number): boolean {
   const liq = liquidationPrice(p)
   return p.side === 'up' ? mark <= liq : mark >= liq
 }

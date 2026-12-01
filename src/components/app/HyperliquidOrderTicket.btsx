@@ -2,30 +2,59 @@ import { useEffect, useState, useRef } from "octane";
 import { isAddressEqual, type Address, type WalletClient } from "viem";
 import { useWallet } from "@/wallet/context.btsx";
 import WalletModal from "@/components/head/WalletModal.btsx";
-import { authorizeHlTrading, checkHlOrder, fetchHlTradingAccount, hasHlTradingSession, hasPendingHlOrder, reviewHlOrder, submitHlOrder, type HlOrderPreview } from "@/lib/hyperliquid/trading";
-import { fmtPrice } from "./assetFormat";
+import { authorizeHlTrading, checkHlOrder, hasHlTradingSession, hasPendingHlOrder, HlAccountNotActivatedError, reviewHlOrder, submitHlOrder, type HlOrderPreview } from "@/lib/hyperliquid/trading";
+import type { useHlTradingAccount } from "@/hooks/useHlTradingAccount";
+import type { TradeMode } from "@/hooks/useLiveAccount";
+import { formatTradingBalance, type TradingBalance } from "@/hooks/useTradingBalance";
+import { fmtPrice, fmtSize, fmtUsd } from "./assetFormat";
+import PositionOrderControls from "./PositionOrderControls.btsx";
+import PositionTicketSummary from "./PositionTicketSummary.btsx";
+import TradingVenueTabs from "./TradingVenueTabs.btsx";
 
 module
-  type Account = Awaited<ReturnType<typeof fetchHlTradingAccount>>;
+  type TicketProps = {
+    coin: string;
+    base: string;
+    tickSz?: number;
+    maxLeverage: number;
+    markPx?: number;
+    quote: { bid?: number; ask?: number };
+    trading: ReturnType<typeof useHlTradingAccount>;
+    balance: TradingBalance;
+    buy: boolean;
+    setBuy: (buy: boolean) => void;
+    setVenue: (venue: TradeMode) => void;
+  };
+
+component TicketHeader
+  props { setVenue, disabled }: { setVenue: TicketProps["setVenue"]; disabled?: boolean }
+  header.sim-head(className="flex-wrap gap-y-1")
+    h2 Hyperliquid Live Trading
+    TradingVenueTabs(venue="live" setVenue={setVenue} liveOption="Hyperliquid" disabled={disabled})
 
 component ConnectedTicket
-  props { user, wallet, coin, base }: { user: Address; wallet: WalletClient; coin: string; base: string }
+  props { user, wallet, coin, base, tickSz, maxLeverage, markPx, quote, trading, balance, buy, setBuy, setVenue }: TicketProps & { user: Address; wallet: WalletClient }
   setup
-    const [account, setAccount] = useState<Account | null>(null);
-    const [readError, setReadError] = useState(false);
-    const [refresh, setRefresh] = useState(0);
+    const { account, readError, refreshAccount } = trading;
     const [authorized, setAuthorized] = useState(hasHlTradingSession(user));
     const [pending, setPending] = useState(hasPendingHlOrder(user, coin));
-    const [buy, setBuy] = useState(true);
-    const [notional, setNotional] = useState("");
+    const [notional, setNotional] = useState(0);
     const [preview, setPreview] = useState<HlOrderPreview | null>(null);
     const [busy, setBusy, getBusy] = useState(false);
-    const [error, setError] = useState<string | null>(null);
+    const [error, setError] = useState<Error | null>(null);
     const [receipt, setReceipt] = useState<string | null>(null);
     const mounted = useRef(false);
     const position = account?.position;
     const leverage = account?.asset.leverage;
-    const validAmount = Number.isFinite(Number(notional)) && Number(notional) > 0;
+    const entryEst = buy ? quote.ask : quote.bid;
+    const estimate = entryEst && notional > 0 ? notional / entryEst : undefined;
+    const maxSize = Number(account?.asset.maxTradeSzs?.[buy ? 0 : 1]);
+    const notionalAtMark = maxSize * (markPx ?? Number(account?.asset.markPx));
+    const maxNotional = Number.isFinite(notionalAtMark) ? Math.max(0, Math.floor(notionalAtMark * 100) / 100) : 0;
+    const setFraction = (fraction: number) => setNotional(fraction === 1 ? maxNotional : Math.floor(maxNotional * fraction * 100) / 100);
+    const size = Math.abs(Number(position?.szi));
+    const mark = markPx ?? (position ? Number(position.positionValue) / size : undefined);
+    const liquidation = position?.liquidationPx ? Number(position.liquidationPx) : undefined;
 
     useEffect(() => {
       mounted.current = true;
@@ -33,36 +62,10 @@ component ConnectedTicket
     }, []);
 
     useEffect(() => {
-      let active = true;
-      let reading = false;
-      const read = async () => {
-        if (reading) return;
-        reading = true;
-        try {
-          const current = await fetchHlTradingAccount(user, coin);
-          if (active) {
-            setAccount(current);
-            setReadError(false);
-          }
-        } catch {
-          if (active) setReadError(true);
-        } finally {
-          reading = false;
-        }
-      };
-      void read();
-      const timer = setInterval(() => void read(), 10_000);
-      return () => {
-        active = false;
-        clearInterval(timer);
-      };
-    }, [user, coin, refresh]);
-
-    useEffect(() => {
       if (!preview) return;
       const timer = setTimeout(() => {
         setPreview(null);
-        setError("The price review expired. Review a new order.");
+        setError(new Error("The price review expired. Review a new order."));
       }, Math.max(0, preview.expiresAfter - Date.now()));
       return () => clearTimeout(timer);
     }, [preview]);
@@ -75,7 +78,7 @@ component ConnectedTicket
       try {
         await task();
       } catch (issue) {
-        if (mounted.current) setError(issue instanceof Error ? issue.message.split("\n")[0] : "Hyperliquid request failed.");
+        if (mounted.current) setError(issue instanceof Error ? issue : new Error("Hyperliquid request failed."));
       } finally {
         if (mounted.current) {
           setPending(hasPendingHlOrder(user, coin));
@@ -90,7 +93,7 @@ component ConnectedTicket
     });
 
     const review = (close: boolean) => run(async () => {
-      const order = await reviewHlOrder(user, coin, close ? { close: true } : { buy, notional: Number(notional) });
+      const order = await reviewHlOrder(user, coin, close ? { close: true } : { buy, notional });
       if (mounted.current) setPreview(order);
     });
 
@@ -107,7 +110,7 @@ component ConnectedTicket
           setReceipt(`${partial ? "Partially filled" : "Filled"} ${fill.totalSz} ${base} at ${fmtPrice(Number(fill.avgPx))} · order #${fill.oid}`);
         }
       } finally {
-        if (mounted.current) setRefresh((version) => version + 1);
+        if (mounted.current) refreshAccount();
       }
     });
 
@@ -115,32 +118,60 @@ component ConnectedTicket
       const result = await checkHlOrder(user, coin);
       if (mounted.current) {
         setReceipt(result);
-        setRefresh((version) => version + 1);
+        refreshAccount();
       }
     });
 
-  p.sim-mode.is-live(title={user}) #{user.slice(0, 6)}…#{user.slice(-4)} · Mainnet · real funds
-  if account && leverage
-    p.sim-mode #{leverage.value}× #{leverage.type === "cross" ? "cross" : "isolated"} margin
-  if position
-    dl.sim-rows
-      .sim-row
-        dt Position
-        dd #{Number(position.szi) > 0 ? "Long" : "Short"} · #{position.szi.replace(/^-/, "")} #{base}
-      .sim-row
-        dt Entry
-        dd #{fmtPrice(Number(position.entryPx))}
-      .sim-row
-        dt Unrealized PnL
-        dd #{fmtPrice(Number(position.unrealizedPnl))}
-      if position.liquidationPx
-        .sim-row
-          dt Liquidation
-          dd #{fmtPrice(Number(position.liquidationPx))}
+  TicketHeader(setVenue={setVenue} disabled={busy})
+  p.sim-mode.is-live(className="flex-wrap" title={user})
+    span.sim-mode-dot
+    span #{user.slice(0, 6)}…#{user.slice(-4)} · Mainnet
+    if balance.balance !== null
+      span · #{formatTradingBalance(balance)} available margin
   if readError
     fragment
       p.sim-error(role="alert") Could not load your Hyperliquid account.
-      button.sim-chip(type="button" disabled={busy} onClick={() => setRefresh((version) => version + 1)}) Refresh account
+      button.sim-chip(type="button" disabled={busy} onClick={refreshAccount}) Refresh account
+  if position || (authorized && !pending && (account || preview))
+    div(className={position || preview?.reduceOnly ? "sim-open" : "sim-form"})
+      if position
+        PositionTicketSummary(
+          ~ base={base} side={Number(position.szi) > 0 ? "up" : "down"} leverage={position.leverage.value} size={size} margin={Number(position.marginUsed)}
+          ~ entry={Number(position.entryPx)} mark={mark} tickSz={tickSz} roe={Number(position.returnOnEquity) * 100}
+          ~ pnl={Number(position.unrealizedPnl)} pnlLabel="Unrealized PnL" pnlTitle="Unrealized PnL reported by Hyperliquid"
+          ~ liquidation={liquidation} liquidationLabel="Liq. price"
+          ~ )
+      elseif leverage && !preview?.reduceOnly
+        fragment
+          PositionOrderControls(
+            ~ side={buy ? "up" : "down"} onSideChange={(side) => setBuy(side === "up")}
+            ~ amount={notional} amountLimit={Math.max(notional, maxNotional)} amountLabel="Target notional" amountSuffix="USD"
+            ~ onAmountChange={setNotional} onAmountPreset={maxNotional > 0 ? setFraction : undefined}
+            ~ amountDisabled={maxNotional === 0 && notional === 0} disabled={busy || Boolean(preview)}
+            ~ leverage={leverage.value} maxLeverage={maxLeverage} leverageNote={`${leverage.type === "cross" ? "Cross" : "Isolated"} margin · Multiplier set on Hyperliquid`}
+            ~ )
+          dl.sim-rows
+            .sim-row
+              dt Position size (est.)
+              dd #{preview ? `${preview.size} ${base}` : estimate === undefined ? "—" : `${fmtSize(estimate)} ${base}`}
+            .sim-row
+              dt Entry (est.)
+              dd #{fmtPrice(entryEst, tickSz)}
+      if authorized && !pending
+        if preview
+          .sim-confirm(role="alertdialog" aria-label={preview.reduceOnly ? "Confirm position close" : "Confirm live order"})
+            strong #{preview.reduceOnly ? "Close position on Hyperliquid?" : "Place live order on Hyperliquid?"}
+            p #{preview.buy ? "Buy" : "Sell"} #{preview.size} #{base} at #{preview.buy ? "no more than" : "no less than"} #{preview.limit}. Any unfilled size will be cancelled.
+            if !preview.reduceOnly
+              p #{preview.leverage.value}× #{preview.leverage.type} margin · mainnet
+            .sim-confirm-actions
+              button.sim-chip(type="button" onClick={() => setPreview(null)}) Cancel
+              button.sim-submit(className={preview.buy ? "is-up" : "is-down"} type="button" disabled={busy} onClick={confirm}) #{preview.reduceOnly ? "Confirm close" : "Confirm live order"}
+        elseif position
+          button.sim-submit.sim-close(type="button" disabled={busy} onClick={() => review(true)}) #{busy ? "Preparing order…" : "Close position"}
+        else
+          button.sim-submit(className={buy ? "is-up" : "is-down"} type="button" disabled={busy || !(notional > 0)} onClick={() => review(false)})
+            | #{busy ? "Preparing order…" : `Review ${buy ? "Up" : "Down"} · ${fmtUsd(notional)} notional`}
   if pending
     fragment
       p.sim-note Check the last order’s status before placing a new one.
@@ -148,54 +179,36 @@ component ConnectedTicket
   elseif !authorized
     fragment
       p.sim-note Approve a Hyperliquid API wallet for this browser session.
-      button.sim-submit.is-up(type="button" disabled={busy} onClick={authorize}) #{busy ? "Check your wallet…" : "Authorize live trading"}
-  elseif preview
-    .sim-confirm
-      strong #{preview.reduceOnly ? "Close position on Hyperliquid?" : "Place live order on Hyperliquid?"}
-      p #{preview.buy ? "Buy" : "Sell"} #{preview.size} #{base} at #{preview.buy ? "no more than" : "no less than"} #{preview.limit}. Any unfilled size will be cancelled.
-      if !preview.reduceOnly
-        p #{preview.leverage.value}× #{preview.leverage.type} margin · mainnet
-      .sim-confirm-actions
-        button.sim-chip(type="button" onClick={() => setPreview(null)}) Cancel
-        button.sim-submit(className={preview.buy ? "is-up" : "is-down"} type="button" onClick={confirm}) #{preview.reduceOnly ? "Confirm close" : "Confirm live order"}
-  elseif account && !readError
-    fragment
-      if position
-        button.sim-submit.sim-close(type="button" disabled={busy} onClick={() => review(true)}) #{busy ? "Preparing order…" : "Review close"}
-      else
-        fragment
-          .sim-sides(role="radiogroup" aria-label="Direction")
-            button.sim-side.is-up(type="button" role="radio" aria-checked={buy} className={buy && "is-active"} disabled={busy} onClick={() => setBuy(true)}) Long
-            button.sim-side.is-down(type="button" role="radio" aria-checked={!buy} className={!buy && "is-active"} disabled={busy} onClick={() => setBuy(false)}) Short
-          label.sim-field
-            span.sim-field-head Target notional (USD)
-            span.sim-input
-              input(type="number" min="0" step="any" inputMode="decimal" value={notional} disabled={busy} onInput={(event) => setNotional(event.currentTarget.value)})
-          button.sim-submit(className={buy ? "is-up" : "is-down"} type="button" disabled={busy || !validAmount} onClick={() => review(false)}) #{busy ? "Preparing order…" : "Review order"}
-      button.sim-link(type="button" disabled={busy} onClick={authorize}) Renew trading authorization
-  elseif !readError
+      button.sim-submit.is-up(type="button" disabled={busy} onClick={authorize}) #{busy ? "Authorizing…" : "Authorize live trading"}
+  elseif account && !preview
+    button.sim-link(type="button" disabled={busy} onClick={authorize}) Renew trading authorization
+  elseif !preview && !readError
     p.sim-loading(role="status") Loading your Hyperliquid account…
   if error
-    p.sim-error(role="alert") #{error}
+    fragment
+      p.sim-error(role="alert") #{error.message.split("\n")[0]}
+      if error instanceof HlAccountNotActivatedError
+        a.sim-link(href="https://app.hyperliquid.xyz/trade" target="_blank" rel="noreferrer") Open Hyperliquid to deposit
   if receipt
     p.sim-result(role="status") #{receipt}
 
-props { coin, base }: { coin: string; base: string }
+props { coin, base, tickSz, maxLeverage, markPx, quote, trading, balance, buy, setBuy, setVenue }: TicketProps
 setup
   const wallet = useWallet();
   const [walletModal, setWalletModal] = useState(false);
   const closeWalletModal = () => setWalletModal(false);
+  const position = trading.account?.position;
+  const isUp = position ? Number(position.szi) > 0 : buy;
   useEffect(() => {
     if (wallet.isConnected) setWalletModal(false);
   }, [wallet.isConnected]);
 
-section.sim#content(data-mode="live")
-  header.sim-head
-    h2 Live on Hyperliquid
+section.sim#content(data-side={isUp ? "up" : "down"} data-mode="live")
   if wallet.isConnected && wallet.address && wallet.accountType === "json-rpc"
-    ConnectedTicket(key={`${wallet.address}:${wallet.wallet?.id ?? ""}:${coin}`} user={wallet.address} wallet={wallet.walletClient} coin={coin} base={base})
+    ConnectedTicket(key={`${wallet.address}:${wallet.wallet?.id ?? ""}:${coin}`} user={wallet.address} wallet={wallet.walletClient} coin={coin} base={base} tickSz={tickSz} maxLeverage={maxLeverage} markPx={markPx} quote={quote} trading={trading} balance={balance} buy={buy} setBuy={setBuy} setVenue={setVenue})
   else
     fragment
+      TicketHeader(setVenue={setVenue})
       p.sim-note Connect the wallet you use for Hyperliquid mainnet.
       button.sim-submit.is-up(type="button" onClick={() => setWalletModal(true)}) Connect wallet
       WalletModal(open={walletModal} onClose={closeWalletModal})

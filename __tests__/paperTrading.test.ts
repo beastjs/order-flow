@@ -3,6 +3,7 @@ import {
   STARTING_BALANCE,
   TAKER_FEE,
   closePosition,
+  estimateNetClosePnl,
   isLiquidated,
   liquidationPrice,
   metrics,
@@ -46,6 +47,25 @@ describe("paper position math", () => {
   it("caps a liquidation loss at margin plus the opening fee", () => {
     const p = openPosition("X", "up", 100, 50, 200);
     expect(closePosition(p, 150, true).realized).toBeCloseTo(-(100 + 5000 * TAKER_FEE));
+  });
+
+  it("estimates the paper settlement at the bid for long positions and ask for short positions", () => {
+    const quote = { bid: 103, ask: 104, mark: 110 };
+    const long = openPosition("X", "up", 100, 2, 100);
+    const short = openPosition("X", "down", 100, 2, 100);
+    expect(estimateNetClosePnl(long, quote, "paper")).toBeCloseTo(closePosition(long, quote.bid).realized);
+    expect(estimateNetClosePnl(short, quote, "paper")).toBeCloseTo(closePosition(short, quote.ask).realized);
+    expect(estimateNetClosePnl(long, { mark: 110 }, "paper")).toBeNull();
+    expect(estimateNetClosePnl(long, { bid: 51, mark: 49 }, "paper")).toBeCloseTo(closePosition(long, 51, true).realized);
+  });
+
+  it("uses the recorded OKX taker fee and signed funding for personal positions", () => {
+    const position = { ...openPosition("X", "up", 100, 2, 100), openFee: 0.2 };
+    const quote = { bid: 110, ask: 112, mark: 115 };
+    expect(estimateNetClosePnl(position, quote, "personal", -1.5)).toBeCloseTo(18.08);
+    expect(estimateNetClosePnl({ ...position, side: "down" }, quote, "personal", 1.5)).toBeCloseTo(-22.924);
+    expect(estimateNetClosePnl(position, quote, "live")).toBeCloseTo(19.58);
+    expect(estimateNetClosePnl(position, { bid: 10 }, "live")).toBeCloseTo(-100.2);
   });
 
   const followUpCases: {

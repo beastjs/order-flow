@@ -4,6 +4,7 @@
 // returns an unsubscribe function.
 // ============================================================
 
+import type { AllDexsClearinghouseStateEvent } from '@nktkas/hyperliquid/api/subscription'
 import type { HlStream } from './client'
 import type {
   HlAssetCtx,
@@ -12,6 +13,7 @@ import type {
   HlBookLevel,
   HlCandle,
   HlInterval,
+  HlOpenPosition,
   HlTrade,
   HlWireAssetCtx,
   HlWireBook,
@@ -27,6 +29,9 @@ const n = (v: unknown): number => {
 const opt = (v: unknown): number | null => (v === null || v === undefined || v === '' ? null : n(v))
 
 const HOUR = 3_600_000
+
+type DexStates = AllDexsClearinghouseStateEvent['clearinghouseStates']
+type HlClearinghouseSnapshot = { clearinghouseStates: DexStates | Record<string, DexStates[number][1]> }
 
 // ─── parsers (exported for tests / REST reuse) ──────────────
 
@@ -132,7 +137,36 @@ export function hlChannels(stream: HlStream) {
     assetCtx: (coin: string, cb: (c: HlAssetCtx) => void) =>
       stream.subscribe<{ coin: string; ctx: HlWireAssetCtx }>({ type: 'activeAssetCtx', coin }, (d) => {
         if (d?.ctx) cb(parseAssetCtx(d.coin, d.ctx))
-      })
+      }),
+
+    /** Full snapshot of a wallet's perpetual positions across the main and builder DEXs. */
+    openPositions: (user: string, cb: (positions: HlOpenPosition[]) => void) =>
+      stream.subscribe<HlClearinghouseSnapshot>({ type: 'allDexsClearinghouseState', user: user.toLowerCase() }, (data) => {
+        const states = data?.clearinghouseStates
+        if (!states || typeof states !== 'object') return
+        const dexes = Array.isArray(states) ? states : Object.entries(states)
+        const positions = dexes.flatMap(([dex, state]) => (state?.assetPositions ?? []).flatMap(({ position }) => {
+          const signedSize = n(position.szi)
+          if (!Number.isFinite(signedSize) || signedSize === 0 || !position.coin) return []
+          const size = Math.abs(signedSize)
+          const mark = n(position.positionValue) / size
+          const pnl = opt(position.unrealizedPnl)
+          const roe = opt(position.returnOnEquity)
+          return [{
+            coin: dex && !position.coin.includes(':') ? `${dex}:${position.coin}` : position.coin,
+            side: signedSize > 0 ? 'up' as const : 'down' as const,
+            leverage: position.leverage.value,
+            size,
+            entry: n(position.entryPx),
+            margin: n(position.marginUsed),
+            mark: mark > 0 && Number.isFinite(mark) ? mark : undefined,
+            liquidation: opt(position.liquidationPx) ?? undefined,
+            pnl: pnl !== null && Number.isFinite(pnl) ? pnl : null,
+            roe: roe !== null && Number.isFinite(roe) ? roe * 100 : null,
+          }]
+        }))
+        cb(positions)
+      }),
   }
 }
 

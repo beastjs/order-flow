@@ -37,8 +37,11 @@ function fakeOkx() {
     permissions: "read_only,trade",
     accountUid: "personal-uid",
     accountLevel: "2",
+    demoAvailable: "42.50",
+    liveAvailable: "42.50",
     personalSize: "0",
     personalSide: "long",
+    personalFunding: "0",
     preparationDelayMs: 0,
   };
   const ok = (data: unknown[]) => new Response(JSON.stringify({ code: "0", msg: "", data }));
@@ -56,9 +59,12 @@ function fakeOkx() {
     if (url.pathname === "/api/v5/market/ticker") return ok([{ bidPx: String(state.bid), askPx: String(state.ask) }]);
     if (url.pathname === "/api/v5/public/mark-price") return ok([{ instId: AAPL, markPx: String(state.mark) }]);
     if (url.pathname === "/api/v5/account/config") return ok([{ posMode: state.posMode, perm: state.permissions, uid: state.accountUid, acctLv: state.accountLevel }]);
-    if (url.pathname === "/api/v5/account/balance") return ok([{ details: [{ ccy: "USDT", availBal: "42.50" }] }]);
+    if (url.pathname === "/api/v5/account/balance") {
+      const demo = (init?.headers as Record<string, string>)["x-simulated-trading"] === "1";
+      return ok([{ details: [{ ccy: "USDT", availBal: demo ? state.demoAvailable : state.liveAvailable }] }]);
+    }
     if (url.pathname === "/api/v5/account/positions") return ok(state.personalSize === "0" ? [] : [
-      { instId: AAPL, mgnMode: "isolated", posSide: state.personalSide, pos: state.personalSize },
+      { instId: AAPL, mgnMode: "isolated", posSide: state.personalSide, pos: state.personalSize, fundingFee: state.personalFunding },
     ]);
     if (url.pathname === "/api/v5/account/set-position-mode") {
       state.posMode = "long_short_mode";
@@ -196,6 +202,28 @@ describe("My OKX", () => {
     expect(page).toMatchObject([{ _id: opened.positionId, status: "closed", okxMode: "demo" }]);
   });
 
+  it("reads accrued funding with the connected demo key and its current revision", async () => {
+    const { user, admin } = await setup();
+    await user.action(api.okxConnections.connect, demo);
+    const { connection } = await user.query(api.okxConnections.status, {});
+    const args = { connectionRevision: connection!.revision };
+    okx.state.personalSize = "0.28";
+    okx.state.personalFunding = "-0.125";
+    await expect(user.action(api.okxConnections.positionFunding, args)).resolves.toEqual([
+      { instId: AAPL, side: "up", contracts: 0.28, funding: -0.125 },
+    ]);
+    expect(okx.sent.at(-1)).toMatchObject({
+      method: "GET", path: "/api/v5/account/positions?instType=SWAP",
+      headers: { "OK-ACCESS-KEY": demo.key, "x-simulated-trading": "1" },
+    });
+    const count = okx.sent.length;
+    await expect(admin.action(api.okxConnections.positionFunding, args)).rejects.toThrow(/connection changed/i);
+    await expect(user.action(api.okxConnections.positionFunding, { connectionRevision: "stale" })).rejects.toThrow(/connection changed/i);
+    expect(okx.sent).toHaveLength(count);
+    okx.state.personalFunding = "";
+    await expect(user.action(api.okxConnections.positionFunding, args)).resolves.toEqual([]);
+  });
+
   it("keeps the current key when its replacement has an unsupported account or position mode", async () => {
     const { user } = await setup();
     await user.action(api.okxConnections.connect, demo);
@@ -204,13 +232,17 @@ describe("My OKX", () => {
 
     okx.state.accountLevel = "4";
     await expect(user.action(api.okxConnections.connect, replacement)).rejects.toThrow(/Futures or Multi-currency margin/);
-    okx.state.accountLevel = "2";
+    okx.state.accountLevel = "3";
     okx.state.posMode = "net_mode";
-    await expect(user.action(api.okxConnections.connect, replacement)).rejects.toThrow(/Long\/short position mode/);
-    expect(okx.sent.some((req) => req.method === "POST")).toBe(false);
+    await expect(user.action(api.okxConnections.connect, replacement)).rejects.toThrow(/Select Hedge mode \(Long\/short\)/);
     expect(await user.query(api.okxConnections.status, {})).toEqual(original);
     expect(await user.action(api.okxConnections.balance, {})).toBe(42.5);
     expect(okx.sent.at(-1)?.headers["OK-ACCESS-KEY"]).toBe(demo.key);
+
+    okx.state.posMode = "long_short_mode";
+    await expect(user.action(api.okxConnections.connect, replacement)).resolves.toBeNull();
+    expect((await user.query(api.okxConnections.status, {})).connection?.keySuffix).toBe("5678");
+    expect(okx.sent.some((req) => req.method === "POST")).toBe(false);
   });
 
   it("rejects a slower key replacement after another replacement commits", async () => {
@@ -261,6 +293,18 @@ describe("My OKX", () => {
     expect(await user.query(api.liveTrading.personalPositions, {})).toMatchObject([{ _id: demoFill.positionId, okxMode: "demo" }]);
     expect(await admin.query(api.liveTrading.personalPositions, {})).toMatchObject([{ _id: liveFill.positionId, okxMode: "live" }]);
     expect(await admin.query(api.liveTrading.openFor, { instId: AAPL })).toMatchObject({ _id: platformFill.positionId });
+    expect(await user.query(api.liveTrading.openPositions, {})).toMatchObject([{ _id: demoFill.positionId, okxMode: "demo" }]);
+    const adminPositions = await admin.query(api.liveTrading.openPositions, {});
+    expect(adminPositions).toHaveLength(2);
+    expect(adminPositions.find((row) => row._id === liveFill.positionId)).toMatchObject({ okxMode: "live", okxConnectionId: expect.any(String) });
+    expect(adminPositions.find((row) => row._id === platformFill.positionId)).toMatchObject({ okxMode: "demo" });
+
+    okx.state.liveAvailable = "129";
+    expect(await user.action(api.okxConnections.balance, { connectionRevision: demoConnection!.revision })).toBe(42.5);
+    expect(await admin.action(api.okxConnections.balance, { connectionRevision: liveConnection!.revision })).toBe(129);
+    const requestCount = okx.sent.length;
+    await expect(admin.action(api.okxConnections.balance, { connectionRevision: demoConnection!.revision })).rejects.toThrow(/connection changed/);
+    expect(okx.sent).toHaveLength(requestCount);
 
     const cases = [
       { credentials: demo, host: "openapi.okx.com", marginMode: "isolated" },
@@ -536,6 +580,7 @@ describe("crash safety", () => {
     okx.state.nextPlace = "network";
     const r = await admin.action(api.liveTrading.open, { instId: AAPL, side: "up", margin: 50, leverage: 10 });
     expect(r.outcome).toBe("pending");
+    expect(await admin.query(api.liveTrading.openPositions, {})).toMatchObject([{ _id: r.positionId, status: "opening", okxMode: "demo" }]);
     expect((await fundsRow(adminId))!.balance).toBeLessThan(1000); // still reserved, not released
 
     // OKX actually did receive it: simulate the order existing, then reconcile.
@@ -543,6 +588,7 @@ describe("crash safety", () => {
     okx.orders.set(order.clOrdId, { ordId: "ordX", state: "filled", avgPx: "353.50", accFillSz: order.sz, fee: "-0.25" });
     await t.action(internal.liveTrading.reconcileOne, { orderId: order._id });
     expect(await admin.query(api.liveTrading.openFor, { instId: AAPL })).toMatchObject({ status: "open", entry: 353.5 });
+    expect(await admin.query(api.liveTrading.openPositions, {})).toMatchObject([{ _id: r.positionId, status: "open", entry: 353.5 }]);
   });
 
   it("a timeout code is NOT treated as a rejection", async () => {
@@ -618,13 +664,19 @@ describe("close + liquidation", () => {
   });
 
   it("close sends a reduce-only order and the balance moves by exactly the realized PnL", async () => {
-    const { admin, adminId, user, fundsRow } = await setup(1000);
+    const { t, admin, adminId, user, fundsRow } = await setup(1000);
     const paginationOpts = { numItems: 5, cursor: null };
     const { positionId } = await admin.action(api.liveTrading.open, { instId: AAPL, side: "up", margin: 50, leverage: 10 });
+    await expect(admin.query(api.liveTrading.openPositions, {})).resolves.toMatchObject([{ _id: positionId, okxMode: "demo" }]);
+    await t.run((ctx) => ctx.db.patch("livePositions", positionId, { okxMode: undefined }));
+    expect(await admin.query(api.liveTrading.openPositions, {})).toMatchObject([{ _id: positionId, status: "open" }]);
+    expect(await user.query(api.liveTrading.openPositions, {})).toEqual([]);
+    expect(await t.query(api.liveTrading.openPositions, {})).toEqual([]);
     expect((await admin.query(api.liveTrading.history, { paginationOpts })).page).toEqual([]);
     okx.state.fill = { avgPx: "360.00", accFillSz: "", fee: "-0.26" };
     const r = await admin.action(api.liveTrading.close, { positionId });
     expect(r.outcome).toBe("filled");
+    expect(await admin.query(api.liveTrading.openPositions, {})).toEqual([]);
     expect(okx.placed()[1].body).toMatchObject({ side: "sell", posSide: "long", sz: "1.41", reduceOnly: true });
 
     const [closed] = (await admin.query(api.liveTrading.listMine, { status: "closed", paginationOpts: { numItems: 5, cursor: null } })).page;
@@ -660,7 +712,7 @@ describe("close + liquidation", () => {
     await admin.action(api.liveTrading.open, { instId: AAPL, side: "up", margin: 50, leverage: 10 });
     const margin = (1.41 * 353.36) / 10;
     const pos = (await admin.query(api.liveTrading.openFor, { instId: AAPL }))!;
-    const liqPx = liquidationPrice({ ...pos, openedAt: 0 });
+    const liqPx = liquidationPrice(pos);
     expect(liqPx).toBeGreaterThan(319);
     expect(liqPx).toBeLessThan(321);
 

@@ -114,6 +114,13 @@ export const glyphSrc = (coin: string, venue: MarketVenue = 'okx') =>
     ? `https://app.hyperliquid.xyz/coins/${coin}.svg`
     : `https://static.okx.com/cdn/oksupport/asset/currency/icon/${coin.split('-')[0].toLowerCase()}.png`
 
+/** Round first so a value like −0.001 displays as $0.00. */
+export function fmtUsd(value: number | null | undefined, signed = false): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—'
+  const cents = Math.round(value * 100) / 100
+  return `${signed && cents > 0 ? '+' : cents < 0 ? '−' : ''}$${Math.abs(cents).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
 /** Position/trade size: compact when large, keeps precision for fractional fills. */
 export function fmtSize(value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value) || value <= 0) return '—'

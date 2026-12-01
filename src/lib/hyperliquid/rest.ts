@@ -3,8 +3,9 @@
 // to seed live charts, and a one-shot snapshot of asset contexts.
 // ============================================================
 
+import type { UserFillsResponse } from '@nktkas/hyperliquid/api/info'
 import { parseAssetCtx, parseCandle } from './channels'
-import type { HlAssetCtx, HlCandle, HlCategory, HlInterval, HlPerpMeta, HlWireAssetCtx, HlWireCandle } from './types'
+import type { HlAssetCtx, HlCandle, HlCategory, HlInterval, HlPerpMeta, HlTradeFill, HlWireAssetCtx, HlWireCandle } from './types'
 
 export const HL_REST = 'https://api.hyperliquid.xyz'
 
@@ -25,14 +26,44 @@ const INTERVAL_MS: Record<HlInterval, number> = {
   '1M': 2_592_000_000
 }
 
-export async function hlInfo<T>(body: Record<string, unknown>): Promise<T> {
+export async function hlInfo<T>(body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${HL_REST}/info`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal
   })
   if (!res.ok) throw new Error(`Hyperliquid info ${String(body.type)} → HTTP ${res.status}`)
   return (await res.json()) as T
+}
+
+/** Recent mainnet perpetual fills for a wallet, newest first. */
+export async function fetchHlTradeHistory(user: string, signal?: AbortSignal): Promise<HlTradeFill[]> {
+  const fills = await hlInfo<UserFillsResponse>({ type: 'userFills', user: user.toLowerCase() }, signal)
+  if (!Array.isArray(fills)) throw new Error('Invalid Hyperliquid trade history.')
+
+  const history = new Map<number, HlTradeFill>()
+  for (const fill of fills) {
+    // Spot uses @index or BASE/QUOTE. Perp symbols can include a builder DEX prefix.
+    if (!fill || typeof fill.coin !== 'string' || !/^[\w.-]+(?::[\w.-]+)?$/.test(fill.coin)) continue
+    if (!Number.isSafeInteger(fill.tid) || !Number.isSafeInteger(fill.time) || !Number.isFinite(new Date(fill.time).valueOf())) continue
+    if (fill.side !== 'B' && fill.side !== 'A') continue
+    const price = Number(fill.px)
+    const size = Number(fill.sz)
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(size) || size <= 0) continue
+
+    const buy = fill.side === 'B'
+    const reducesPosition = Number(fill.startPosition) * (buy ? 1 : -1) < 0
+    const closedPnl = typeof fill.closedPnl === 'string' && fill.closedPnl.trim() ? Number(fill.closedPnl) : NaN
+    const fee = typeof fill.fee === 'string' && fill.fee.trim() ? Number(fill.fee) : NaN
+    history.set(fill.tid, {
+      id: fill.tid, coin: fill.coin, direction: fill.dir, side: buy ? 'buy' : 'sell', price, size, time: fill.time,
+      fee: Number.isFinite(fee) ? fee : null,
+      feeToken: fill.feeToken,
+      closedPnl: reducesPosition && Number.isFinite(closedPnl) ? closedPnl : null,
+    })
+  }
+  return [...history.values()].sort((a, b) => b.time - a.time || b.id - a.id)
 }
 
 /** Candle history, oldest first. Hyperliquid serves at most the last 5000 candles. */

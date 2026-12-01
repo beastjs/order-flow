@@ -9,8 +9,7 @@ import { Avatar, signInErrorMessage } from "@/components/head/SignButton.btsx";
 import { isFirebaseConfigured } from "@/lib/firebase";
 import { signInWithGoogle, signOutUser, useFirebaseUser, useRememberedAccounts } from "@/lib/firebase/auth";
 import { getAccountLabel } from "@/lib/firebase/accounts";
-import { useAvailableBalance, useOpenPositions } from "@/hooks/usePaperAccount";
-import { usePersonalPositions } from "@/hooks/useLiveAccount";
+import { formatTradingBalance, useTradingBalance, type TradingBalance } from "@/hooks/useTradingBalance";
 import { useConvexAuth, useConvexQuery } from "@/hooks/useConvex";
 import { api } from "@@/convex/_generated/api";
 import { cn } from "@/lib/utils";
@@ -24,14 +23,13 @@ module
   const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`
 
 component Panel
-  props { onClose, onConnectWallet, onTopUp, onOkx }: { onClose: () => void; onConnectWallet: () => void; onTopUp: () => void; onOkx: () => void }
+  props { onClose, onConnectWallet, onTopUp, onOkx, tradingBalance, openCount }: { onClose: () => void; onConnectWallet: () => void; onTopUp: () => void; onOkx: () => void; tradingBalance?: TradingBalance; openCount: number }
   setup
     const location = useLocation();
     const onPositions = location.pathname === "/perps" && (location.search as { tab?: string }).tab === "positions";
     const onMarkets = location.pathname.startsWith("/perps") && !onPositions;
     const onTerminal = location.pathname.startsWith("/terminal");
-    const openCount = useOpenPositions().rows.length + usePersonalPositions().rows.length;
-    const available = useAvailableBalance();
+    const available = useTradingBalance(tradingBalance);
     const authed = useConvexAuth().isAuthenticated;
     const usdBalance = useConvexQuery(api.funds.usd, authed ? {} : "skip").data;
     const wallet = useWallet();
@@ -64,8 +62,8 @@ component Panel
       Link.mobile-menu-row(to="/perps" search={{ tab: "positions" }} onClick={onClose})
         span
           | Available
-          small #{available.mode === "cloud" ? "Paper balance · your account" : "Practice balance"}
-        strong #{usd(available.balance)}
+          small #{available.label}
+        strong #{formatTradingBalance(available)}
       if user
         fragment
           button.mobile-menu-row(type="button" disabled={!authed} onClick={onTopUp})
@@ -111,6 +109,7 @@ component Panel
       if error
         p.sim-error #{error}
 
+props { tradingBalance, openCount }: { tradingBalance?: TradingBalance; openCount: number }
 setup
   const { user } = useFirebaseUser();
   const wallet = useWallet();
@@ -165,7 +164,7 @@ setup
     else
       Icon(name="menu" size={18})
   if open
-    | #{createPortal(createElement(Panel, { onClose: close, onConnectWallet: () => { setOpen(false); setWalletModal(true); }, onTopUp: () => { setOpen(false); setTopUp(true); }, onOkx: () => { setOpen(false); setOkxUser(user?.uid ?? null); } }), document.body)}
+    | #{createPortal(createElement(Panel, { tradingBalance, openCount, onClose: close, onConnectWallet: () => { setOpen(false); setWalletModal(true); }, onTopUp: () => { setOpen(false); setTopUp(true); }, onOkx: () => { setOpen(false); setOkxUser(user?.uid ?? null); } }), document.body)}
   WalletModal(open={walletModal && !wallet.isConnected} onClose={() => setWalletModal(false)})
   TopUpModal(open={topUp && Boolean(user)} onClose={() => setTopUp(false)})
   if user && okxUser === user.uid

@@ -5,6 +5,7 @@ import Landing from './routes/Landing.btsx'
 import TerminalPage from './routes/TerminalPage.btsx'
 import Perps from './routes/Perps.btsx'
 import AssetPage from './routes/AssetPage.btsx'
+import type { TradeMode } from './hooks/useLiveAccount'
 
 const rootRoute = createRootRoute({ component: RootLayout })
 
@@ -32,9 +33,9 @@ const assetRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'perps/$assetId',
   component: AssetPage,
-  validateSearch: (search): VenueSearch & { trade?: 'personal' } => ({
+  validateSearch: (search): VenueSearch & { trade?: Exclude<TradeMode, 'paper'> } => ({
     ...validateVenue(search),
-    ...(search.trade === 'personal' ? { trade: 'personal' } : {})
+    ...(search.trade === 'live' || (search.trade === 'personal' && search.venue !== 'hyperliquid') ? { trade: search.trade } : {})
   })
 })
 

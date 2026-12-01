@@ -1,0 +1,65 @@
+import type { OctaneNode } from "octane";
+import { Link } from "@octanejs/tanstack-router";
+import { Icon } from "@/lib/icons";
+import type { PaperPosition } from "@/lib/paper/math";
+import { cn } from "@/lib/utils";
+import { AssetGlyph } from "./AssetIndex.btsx";
+import { fmtPct, fmtPrice, fmtSize, fmtUsd, type MarketVenue } from "./assetFormat";
+
+module
+  interface PositionRowProps {
+    asset: { assetId: string; base: string; venue: MarketVenue; search: { venue?: "hyperliquid"; trade?: "live" | "personal" } };
+    position: Pick<PaperPosition, "side" | "leverage" | "size" | "entry" | "margin">;
+    mark?: number;
+    liquidation?: number;
+    pnl: number | null;
+    pnlLabel?: string;
+    pnlTitle?: string;
+    roe?: number | null;
+    opening?: boolean;
+    detail: OctaneNode;
+    children: OctaneNode;
+  }
+
+props { asset, position, mark, liquidation, pnl, pnlLabel = "Net PnL", pnlTitle, roe, opening, detail, children }: PositionRowProps
+setup
+  const pnlClass = pnl === null ? "" : pnl >= 0 ? "is-up" : "is-down opacity-90";
+  const returnOnEquity = roe === undefined && pnl !== null && position.margin > 0 ? (pnl / position.margin) * 100 : roe;
+
+article.pos-article(className="portrait:flex-col! portrait:rounded-md! hover:border-(--text-secondary)/50! transition-[border-color] duration-300 ease-out" data-side={position.side})
+  .pos-row
+    Link.pos-asset(to="/perps/$assetId" params={{ assetId: asset.assetId }} search={asset.search})
+      AssetGlyph(base={asset.base} coin={asset.assetId} venue={asset.venue} size={38})
+      span.pos-asset-name
+        strong #{asset.base}
+        div(className="flex items-center")
+          span.pos-side(className={position.side === "up" ? "is-up" : "is-down"})
+            Icon(name={position.side} className="size-5")
+          span(className="font-[450]") #{position.leverage}x
+    .pos-cell(className="portrait:hidden!")
+      span.pos-label Margin
+      span #{fmtSize(opening ? undefined : position.margin)}
+    .pos-cell(className="portrait:hidden!")
+      span.pos-label Size
+      span #{fmtSize(opening ? undefined : position.size)}
+
+    .pos-cell(className="portrait:hidden!")
+      span.pos-label Entry
+      span #{fmtPrice(opening ? undefined : position.entry)}
+    .pos-cell(className="portrait:hidden!")
+      span.pos-label Mark
+      span #{fmtPrice(mark)}
+    .pos-cell(className="portrait:hidden!")
+      span.pos-label Liq
+      span.is-down #{fmtPrice(liquidation)}
+    .pos-cell.pos-pnl(className="portrait:items-end!" title={pnlTitle ?? "Estimated net PnL at the current bid or ask"})
+      span.pos-label(className="portrait:hidden!") #{pnlLabel}
+      span.pos-pnl-val(className={cn("portrait:text-lg! portrait:text-right portrait:font-[600]", pnlClass)})
+        span(className="portrait:block!") #{fmtUsd(pnl, true)}
+        small(className={cn(pnlClass, "hidden lg:visible")}) #{returnOnEquity == null ? "" : fmtPct(returnOnEquity, 1)}
+    // .pos-cell.pos-follow-up-cell #{detail}
+  .pos-row-actions #{children}
+
+// span(class="block text-[rgb(144,144,144)] _[font-family:OKXSans,_apple-system,_system-ui,_Helvetica_Neue,_PingFang_SC,_Hiragino_Sans_GB,_Microsoft_YaHei,_Arial,_sans-serif] text-[12px] leading-[16px] [white-space-collapse:collapse] [text-wrap-mode:nowrap] underline decoration-dashed decoration-[rgb(108,_108,_108)] decoration-[1px] underline-offset-[4px]") Index
+
+// span(class="block [font-family:OKXSans,_apple-system,_system-ui,_Helvetica_Neue,_PingFang_SC,_Hiragino_Sans_GB,_Microsoft_YaHei,_Arial,_sans-serif] text-[12px] font-medium leading-[16px] [white-space-collapse:collapse] [text-wrap-mode:nowrap] [transform-origin:19.3477px_8px]") 104.03

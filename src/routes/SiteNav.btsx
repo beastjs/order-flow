@@ -4,11 +4,16 @@ import WalletButton from "@/components/head/WalletButton.btsx";
 import SignButton from "@/components//head/SignButton.btsx";
 import BalancePill from "@/components/head/BalancePill.btsx";
 import MobileMenu from "@/components/terminal/MobileMenu.btsx";
+import { useConvexAuth } from "@/hooks/useConvex";
 import { useOpenPositions } from "@/hooks/usePaperAccount";
-import { usePersonalPositions } from "@/hooks/useLiveAccount";
+import { useHlOpenPositions } from "@/hooks/useHlOpenPositions";
+import { useLiveAccount, useLiveConfig, useOkxConnection, useOkxPositions } from "@/hooks/useLiveAccount";
+import type { TradingBalance } from "@/hooks/useTradingBalance";
 import { useFirebaseUser } from "@/lib/firebase/auth";
+import { useWallet } from "@/wallet/context.btsx";
 import { cn } from "@/lib/utils";
 
+props { tradingBalance }: { tradingBalance?: TradingBalance }
 setup
   // Markets and Positions share /perps (Positions is ?tab=positions), so
   // the router's own active matching can't tell them apart — decide here.
@@ -16,8 +21,27 @@ setup
   const onPositions = location.pathname === "/perps" && (location.search as { tab?: string }).tab === "positions";
   const onMarkets = location.pathname.startsWith("/perps") && !onPositions;
   const onTerminal = location.pathname.startsWith("/terminal");
-  const openCount = useOpenPositions().rows.length + usePersonalPositions().rows.length;
+  const { rows, loading, error } = useOkxPositions();
+  const hlPositions = useHlOpenPositions(useWallet());
+  const openCount = useOpenPositions().rows.length + rows.length + hlPositions.rows.length;
   const { user } = useFirebaseUser();
+  const { isLoading: authLoading } = useConvexAuth();
+  const { data: okxStatus } = useOkxConnection();
+  const connection = okxStatus?.connection;
+  const config = useLiveConfig();
+  const modeOf = (position: typeof rows[number]) => position.okxMode ?? (position.okxConnectionId ? connection?.mode : config?.mode);
+  // Prioritize live exposure. A legacy position with an unknown mode still takes precedence over demo.
+  const position = rows.find((row) => modeOf(row) === "live") ?? rows.find((row) => !modeOf(row)) ?? rows[0];
+  const personal = Boolean(position?.okxConnectionId);
+  const account = useLiveAccount(position?.instId ?? "", position ? (personal ? "personal" : "live") : "paper", connection?.revision);
+  const mode = position && modeOf(position);
+  const accountLabel = personal ? "OKX" : "CFX · OKX";
+  const modeLabel = mode === "live" ? " Live" : mode === "demo" ? " Demo" : "";
+  const navBalance: TradingBalance | undefined = position
+    ? { label: `${accountLabel}${modeLabel}`, balance: account.balance, currency: personal ? "USDT" : "USD" }
+    : loading || error || (user && authLoading)
+      ? { label: "Account", balance: null, currency: "USD" }
+      : tradingBalance;
 
 header.site-nav
   Link.site-brand(to="/" aria-label="Home")
@@ -30,9 +54,9 @@ header.site-nav
       span.site-link-badge(aria-label={`${openCount} open`}) #{openCount ?? 0}
   .site-wallet
     div(className='min-w-[160px]')
-      if user
-        BalancePill
+      if user || navBalance
+        BalancePill(tradingBalance={navBalance})
     WalletButton
     SignButton
   // Phones: everything above collapses into this one menu (hidden on wider screens).
-  MobileMenu
+  MobileMenu(tradingBalance={navBalance} openCount={openCount})

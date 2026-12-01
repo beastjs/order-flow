@@ -1,26 +1,21 @@
-import { useEffect, useLinkedState, useState } from "octane";
+import { createElement, useEffect, useLinkedState, useState } from "octane";
 import { Link } from "@octanejs/tanstack-router";
-import { AssetGlyph } from "./AssetIndex.btsx";
+import PositionRow from "./PositionRow.btsx";
 import PositionExitModal from "./PositionExitModal.btsx";
 import FollowUpOrderModal from "./FollowUpOrderModal.btsx";
+import type { useHlOpenPositions } from "@/hooks/useHlOpenPositions";
 import { usePaperQuotes } from "@/hooks/usePaperQuotes";
+import { splitHlCoin } from "@/lib/hyperliquid";
 import { paperAsset } from "@/lib/paper/instruments";
 import { useOpenPositions, type OpenPositionRow, type SimResult } from "@/hooks/usePaperAccount";
 import { convexErrorMessage } from "@/hooks/useConvex";
-import { estimateClosePnl, liquidationPrice, priceTotalExit, unrealizedPnl } from "@/lib/paper/math";
-import { fmtExitPrice, fmtPct, fmtPrice, fmtSize } from "./assetFormat";
+import { estimateNetClosePnl, liquidationPrice, priceTotalExit } from "@/lib/paper/math";
+import { fmtExitPrice, fmtPct, fmtPrice, fmtUsd as usd } from "./assetFormat";
 import { cn } from "@/lib/utils";
-import {Icon, type IconName} from "@/lib/icons";
+import { Icon } from "@/lib/icons";
 
 module
   const CLOSE_ALL_CONFIRM_MS = 5_000;
-
-  // Round first so a value like −0.001 prints "$0.00", not "−$0.00".
-  const usd = (v: number | null | undefined, signed = false) => {
-    if (v === null || v === undefined || !Number.isFinite(v)) return "—"
-    const cents = Math.round(v * 100) / 100
-    return `${signed && cents > 0 ? "+" : cents < 0 ? "−" : ""}$${Math.abs(cents).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-  }
 
 component ExitTargetChip
   props { row, kind, value, disabled, onEdit }: { row?: OpenPositionRow; kind: "stop-loss" | "take-profit"; value: number; disabled: boolean; onEdit: () => void }
@@ -43,88 +38,66 @@ component ExitTargetChip
     if price
       span.pos-exit-chip-price(className='portrait:hidden') #{price}
 
-component PositionRow
+component FollowUpButton
+  props { row, disabled, onFollowUp }: { row: OpenPositionRow; disabled: boolean; onFollowUp: (row: OpenPositionRow) => void }
+  setup
+    const p = row.position;
+    const followUpBase = p.followUpOrder && paperAsset(p.followUpOrder.instId).base;
+  button.pos-follow-up(
+    ~ className='portrait:bg-transparent! portrait:hover:bg-(--border)!'
+    ~ type="button"
+    ~ data-armed={Boolean(followUpBase)}
+    ~ aria-label={`${followUpBase ? "Edit" : "Set"} ${row.base} follow-up order`}
+    ~ aria-haspopup="dialog"
+    ~ disabled={disabled}
+    ~ onClick={() => onFollowUp(row)}
+    ~ )
+    Icon(name="bolt" className="size-4.5 shrink-0 text-orange-300")
+    div(className='flex items-center justify-start!')
+      if followUpBase
+        p.pos-follow-up-destination(className='w-[48px]! text-left') #{followUpBase}
+      if followUpBase
+        p #{p.exitTargets?.stopLoss ? '↓' : '↑' }
+      p(className={cn({'hidden': followUpBase})}) Triggers
+
+component PaperPositionRow
   props { row, mark, exit, pnl, busy, disabled, onClose, onExitTargets, onFollowUp }: { row: OpenPositionRow; mark?: number; exit?: number; pnl: number | null; busy: boolean; disabled: boolean; onClose: (row: OpenPositionRow) => void; onExitTargets: (row: OpenPositionRow) => void; onFollowUp: (row: OpenPositionRow) => void }
   setup
     const p = row.position;
-    const canClose = pnl !== null && Boolean(exit);
-    const pnlClass = pnl === null ? "" : pnl >= 0 ? "is-up" : "is-down opacity-90";
+    const canClose = Boolean(exit);
     const stopLoss = p.exitTargets?.stopLoss ?? null;
     const takeProfit = p.exitTargets?.takeProfit ?? null;
     const hasExitTargets = stopLoss !== null || takeProfit !== null;
     const editExitTargets = () => onExitTargets(row);
     const asset = paperAsset(row.instId, row.base);
-    const followUpBase = p.followUpOrder && paperAsset(p.followUpOrder.instId).assetId;
-  article.pos-article(className='portrait:flex-col! portrait:rounded-md! hover:border-(--text-secondary)/50! transition-[border-color] duration-300 ease-out' data-side={p.side})
-    div.pos-row
-      Link.pos-asset(to="/perps/$assetId" params={{ assetId: asset.assetId }} search={asset.search})
-        AssetGlyph(base={row.base} coin={asset.assetId} venue={asset.venue} size={38})
-        span.pos-asset-name
-          strong #{asset.base}
-          div(className='flex items-center')
-            span.pos-side(className={cn(p.side === "up" ? "is-up" : "is-down")})
-              Icon(name={p.side as IconName} className='size-5')
-            span(className='font-[450]') #{p.leverage}x
-      .pos-cell(className='portrait:hidden!')
-        span.pos-label Size
-        span #{fmtSize(p.size)}
-      .pos-cell(className='portrait:hidden!')
-        span.pos-label Entry
-        span #{fmtPrice(p.entry)}
-      .pos-cell(className='portrait:hidden!')
-        span.pos-label Mark
-        span #{fmtPrice(mark)}
-      .pos-cell(className='portrait:hidden!')
-        span.pos-label Liq
-        span.is-down #{mark ? fmtPrice(liquidationPrice(p)) : "—"}
-      .pos-cell(className='hidden!')
-        span.pos-label Margin
-        span #{usd(p.margin)}
+  PositionRow(
+    ~ asset={asset}
+    ~ position={p}
+    ~ mark={mark}
+    ~ liquidation={mark ? liquidationPrice(p) : undefined}
+    ~ pnl={pnl}
+    ~ detail={createElement(FollowUpButton, { row, disabled, onFollowUp })}
+    ~ )
+    if hasExitTargets
+      .pos-exit-chips
+        if stopLoss !== null
+          ExitTargetChip(row={row} kind="stop-loss" value={stopLoss} disabled={disabled} onEdit={editExitTargets})
+        if takeProfit !== null
+          ExitTargetChip(row={row} kind="take-profit" value={takeProfit} disabled={disabled} onEdit={editExitTargets})
+    else
+      button(
+        ~ type="button"
+        ~ className="flex items-center justify-center portrait:bg-(--border)/40 hover:bg-(--border) hover:brightness-135 transition-all duration-200 ease-out active:scale-97 md:w-74! w-full h-[50px] border border-transparent md:hover:border-(--text-muted)/50 rounded-[1px]"
+        ~ aria-label={`Set ${row.base} stop loss and take profit`}
+        ~ aria-haspopup="dialog"
+        ~ disabled={disabled}
+        ~ onClick={editExitTargets}
+        ~ )
+        img(src="/tpsl.svg" className="h-12 w-18" alt="")
+    button.pos-close(className='portrait:bg-(--bg-hover)! portrait:w-fit portrait:h-[50px]! sm:size-[50px]! lg:w-[50px]! portrait:rounded-none! portrait:hover:brightness-145! lg:ml-3! md:mr-0! lg:mr-4! lg:rounded-[4px]! md:size-14! sm:px-0! flex! flex-row! justify-center! items-center! border-none! portrait:transition-colors! duration-280! ease-out! sm:mr-4!' type="button" aria-label={busy ? "Closing" : "Close"} disabled={disabled || !canClose} onClick={() => onClose(row)} title={!canClose ? "Waiting for a price" : pnl === null ? "Close at market" : `Close at market · ${usd(pnl, true)} estimated net PnL`})
+      Icon(name={busy ? 'circle' : 'close'} className='size-6')
 
-      .pos-cell.pos-pnl(className='portrait:items-end!')
-        span.pos-label(className='portrait:hidden!') PnL
-        span.pos-pnl-val(className={cn('portrait:text-lg! portrait:text-right portrait:font-[600]', pnlClass)})
-          span(className='portrait:block!') #{usd(pnl, true)}
-          small(className={cn(pnlClass, 'hidden lg:visible')}) #{pnl === null ? "" : fmtPct((pnl / p.margin) * 100, 0)}
-      .pos-cell.pos-follow-up-cell
-        button.pos-follow-up(
-          ~ className='portrait:bg-transparent! portrait:hover:bg-(--border)!'
-          ~ type="button"
-          ~ data-armed={Boolean(followUpBase)}
-          ~ aria-label={`${followUpBase ? "Edit" : "Set"} ${row.base} follow-up order`}
-          ~ aria-haspopup="dialog"
-          ~ disabled={disabled}
-          ~ onClick={() => onFollowUp(row)}
-          ~ )
-          Icon(name="bolt" className="size-4.5 shrink-0 text-orange-300")
-          div(className='flex items-center justify-start!')
-            if followUpBase
-              p.pos-follow-up-destination(className='w-[48px]! text-left') #{followUpBase}
-            if followUpBase
-              p #{p.exitTargets?.stopLoss ? '↓' : '↑' }
-            p(className={cn({'hidden': followUpBase})}) Triggers
-
-    .pos-row-actions
-      if hasExitTargets
-        .pos-exit-chips
-          if stopLoss !== null
-            ExitTargetChip(row={row} kind="stop-loss" value={stopLoss} disabled={disabled} onEdit={editExitTargets})
-          if takeProfit !== null
-            ExitTargetChip(row={row} kind="take-profit" value={takeProfit} disabled={disabled} onEdit={editExitTargets})
-      else
-        button(
-          ~ type="button"
-          ~ className="flex items-center justify-center portrait:bg-(--border)/40 hover:bg-(--border) hover:brightness-135 transition-all duration-200 ease-out active:scale-97 md:w-74! w-full h-[50px] border border-transparent md:hover:border-(--text-muted)/50 rounded-[1px]"
-          ~ aria-label={`Set ${row.base} stop loss and take profit`}
-          ~ aria-haspopup="dialog"
-          ~ disabled={disabled}
-          ~ onClick={editExitTargets}
-          ~ )
-          img(src="/tpsl.svg" className="h-12 w-18" alt="")
-      button.pos-close(className='portrait:bg-(--bg-hover)! portrait:w-fit portrait:h-[50px]! sm:size-[50px]! lg:w-[50px]! portrait:rounded-none! portrait:hover:brightness-145! lg:ml-3! md:mr-0! lg:mr-4! lg:rounded-[4px]! md:size-14! sm:px-0! flex! flex-row! justify-center! items-center! border-none! portrait:transition-colors! duration-280! ease-out! sm:mr-4!' type="button" aria-label={busy ? "Closing" : "Close"} disabled={disabled || !canClose} onClick={() => onClose(row)} title={canClose ? `Close at market · ${usd(pnl, true)} after fees` : "Waiting for a price"})
-        Icon(name={busy ? 'circle' : 'close'} className='size-6')
-        // span(className='md:hidden portrait:text-lg! font-[450]!') #{busy ? "Closing…" : "Close"}
-
+props { hyperliquid }: { hyperliquid: ReturnType<typeof useHlOpenPositions> }
 setup
   const open = useOpenPositions();
   const instIds = open.rows.map((r) => r.instId);
@@ -151,7 +124,7 @@ setup
     const quote = paperQuote(row.instId);
     const mark = quote.mark ?? quote.last;
     const exit = (row.position.side === "up" ? quote.bid : quote.ask) || quote.last;
-    const pnl = mark ? estimateClosePnl(row.position, unrealizedPnl(row.position, mark), exit) : null;
+    const pnl = estimateNetClosePnl(row.position, quote, "paper");
     return { row, mark, exit, pnl };
   });
 
@@ -201,104 +174,133 @@ setup
     }
   };
 
-section.pos(aria-label="Paper positions")
-  .pos-overview
-    .pos-summary(className='portait:py-2! portrait:grid-cols-2!')
-
-      .pos-stat(className='portrait:hidden!')
-        span Balance
-        strong #{usd(open.balance)}
-      .pos-stat(className='portrait:hidden!')
-        span Open
-        strong #{open.loading ? "—" : open.rows.length}
-      .pos-stat(className='portrait:hidden!')
-        span Margin
-        strong #{usd(totalMargin)}
-
-
-      .pos-stat(className={cn('sm:col-span-2! flex! flex-col! items-center! portrait:px-2!', {'lg:mb-5!': open.totalExitTargets})})
-        span(className={open.totalExitTargets && 'lg:hidden' }) #{open.totalExitTargets ? "Total TP/SL" : "Set Total TP/SL"}
-        if totalStopLoss !== null || totalTakeProfit !== null
-          .pos-exit-chips(className='lg:flex-row!')
-            if totalStopLoss !== null
-              ExitTargetChip(kind="stop-loss" value={totalStopLoss} disabled={false} onEdit={() => setShowTotalTargets(true)})
-            if totalTakeProfit !== null
-              ExitTargetChip(kind="take-profit" value={totalTakeProfit} disabled={false} onEdit={() => setShowTotalTargets(true)})
-        else
-          button(
-            ~ type="button"
-            ~ className={cn("pos-exit-button flex min-h-12 max-w-full w-36! flex-col items-center justify-center hover:bg-(--border) bg-(--border)/80 hover:brightness-125! transition-all duration-200 ease-out active:scale-97 border border-transparent hover:border-(--text-muted)/50 rounded-[1px] disabled:opacity-50", open.totalExitTargets && "is-active border-(--border)!")}
-            ~ aria-label={open.totalExitTargets ? "Edit total take profit and stop loss" : "Set total take profit and stop loss"}
-            ~ aria-haspopup="dialog"
-            ~ disabled={open.loading || closing !== null || (open.rows.length === 0 && !open.totalExitTargets)}
-            ~ onClick={() => setShowTotalTargets(true)}
-            ~ )
-
-            img(src="/tpsl.svg" className="h-12 w-18" alt="")
-      .pos-stat(className='sm:col-span-2! flex! flex-col! items-center!')
-        span Total PnL
-        strong(title="Estimated combined PnL at market after fees" className={totalPnl === null ? "" : totalPnl >= 0 ? "is-up" : "is-down opacity-90"}) #{usd(totalPnl, true)}
-
-    div(className='border-b border-(--border) border-dashed lg:py-6.5!')
-      if (!open.loading && open.rows.length > 0) || closing === "all"
-        button.pos-close.pos-close-all(
-          ~ className={cn("portrait:h-14! portrait:w-full h-16! w-54 rounded-[1px]!", confirming && "is-confirming text-white!")}
-          ~ type="button"
-          ~ disabled={closing !== null}
-          ~ onClick={closeAll}
-          ~ onBlur={() => setConfirmMode(null)}
-          ~ onKeyDown={(event: KeyboardEvent) => {
-            ~ if (event.key === "Escape") setConfirmMode(null);
-            ~ if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
-          ~ }}
-          ~ )
-          | #{closing === "all" ? "Closing positions…" : confirming ? "Confirm close all" : "Close all Positions"}
-
-  if error
-    p.sim-error(role="alert") #{error}
-  if closing === "all"
-    p.sim-mode(role="status") Closing open positions at market…
-  if bulkResult
-    .pos-bulk-result(role="status")
-      if bulkResult.closed > 0
-        p(className={cn("sim-result", bulkResult.realized >= 0 ? "is-up" : "is-down")})
-          | Closed #{bulkResult.closed} #{bulkResult.closed === 1 ? "position" : "positions"} · #{usd(bulkResult.realized, true)} realized PnL
-      elseif bulkResult.failures.length === 0
-        p.sim-mode No positions were open.
-      if bulkResult.failures.length > 0
-        .pos-bulk-errors
-          strong Could not close #{bulkResult.failures.length} #{bulkResult.failures.length === 1 ? "position" : "positions"}
-          ul
-            each failure in bulkResult.failures key failure.instId
-              li #{failure.instId} · #{failure.message}
-  if lastFill
-    p(className={cn("sim-result", lastFill.realized >= 0 ? "is-up" : "is-down")})
-      | Closed #{lastFill.side === "up" ? "Up" : "Down"} #{lastFill.leverage}× #{lastFill.base} at #{fmtPrice(lastFill.exit)} · #{usd(lastFill.realized, true)} (#{fmtPct((lastFill.realized / lastFill.margin) * 100)})
-
-  if open.loading
-    p.lp-grid-empty Loading positions…
-  else
-    .pos-list
-      each item in pricedRows key item.row.key
+if hyperliquid.loading || hyperliquid.reconnecting || hyperliquid.rows.length
+  section.pos-list(className='mt-6!' aria-label="Open Hyperliquid positions")
+    header.ap-panel-head
+      h2(className='flex items-center gap-2')
+        Icon(name='hyperliquid' className='text-[#98fce3] size-7')
+        strong Hyperliquid Live
+    if hyperliquid.loading || hyperliquid.reconnecting
+      p.sim-mode(role="status") #{hyperliquid.loading ? "Loading Hyperliquid positions…" : "Reconnecting to Hyperliquid…"}
+    each position in hyperliquid.rows key position.coin
+      scope
+        setup
+          const { base } = splitHlCoin(position.coin);
+          const search = { venue: "hyperliquid", trade: "live" } as const;
         PositionRow(
-          ~ row={item.row}
-          ~ mark={item.mark}
-          ~ exit={item.exit}
-          ~ pnl={item.pnl}
-          ~ busy={closing === item.row.key}
-          ~ disabled={closing !== null || confirming}
-          ~ onClose={close}
-          ~ onExitTargets={(row: OpenPositionRow) => setTarget({ key: row.key, openedAt: row.position.openedAt, mode: open.mode, kind: "exit" })}
-          ~ onFollowUp={(row: OpenPositionRow) => setTarget({ key: row.key, openedAt: row.position.openedAt, mode: open.mode, kind: "follow-up" })}
+          ~ asset={{ assetId: position.coin, base, venue: "hyperliquid", search }}
+          ~ position={position}
+          ~ mark={position.mark}
+          ~ liquidation={position.liquidation}
+          ~ pnl={position.pnl}
+          ~ pnlLabel="Unrealized PnL"
+          ~ pnlTitle="Unrealized PnL reported by Hyperliquid"
+          ~ roe={position.roe}
+          ~ detail={null}
           ~ )
-      empty
-        .pos-empty
-          p No open paper positions.
-          Link.lp-btn.lp-btn-ghost(to="/perps") Browse markets
+          Link.pos-close(to="/perps/$assetId" params={{ assetId: position.coin }} search={search} aria-label={`Manage ${base} position on Hyperliquid`} className="m-3 inline-flex min-h-12 items-center no-underline portrait:ms-auto!") Manage
 
-  if targetRow && target?.kind === "follow-up"
-    FollowUpOrderModal(row={targetRow} onSave={(order) => open.setFollowUpOrder(targetRow, order)} onClose={() => setTarget(null)})
-  elseif targetRow
-    PositionExitModal(row={targetRow} mode={open.mode} onSave={(targets) => open.setExitTargets(targetRow, targets)} onClose={() => setTarget(null)})
-  if showTotalTargets && !open.loading
-    PositionExitModal(total={{ targets: open.totalExitTargets, margin: totalMargin }} mode={open.mode} onSave={open.setTotalExitTargets} onClose={() => setShowTotalTargets(false)})
+if open.rows.length
+  section.pos(aria-label="Paper positions")
+    header.ap-panel-head
+      h2 Paper positions
+    .pos-overview
+      .pos-summary(className='portait:py-2! portrait:grid-cols-2!')
+
+        .pos-stat(className='portrait:hidden!')
+          span Balance
+          strong #{usd(open.balance)}
+        .pos-stat(className='portrait:hidden!')
+          span Open
+          strong #{open.loading ? "—" : open.rows.length}
+        .pos-stat(className='portrait:hidden!')
+          span Margin
+          strong #{usd(totalMargin)}
+
+
+        .pos-stat(className={cn('sm:col-span-2! flex! flex-col! items-center! portrait:px-2!', {'lg:mb-5!': open.totalExitTargets})})
+          span(className={open.totalExitTargets && 'lg:hidden' }) #{open.totalExitTargets ? "Total TP/SL" : "Set Total TP/SL"}
+          if totalStopLoss !== null || totalTakeProfit !== null
+            .pos-exit-chips(className='lg:flex-row!')
+              if totalStopLoss !== null
+                ExitTargetChip(kind="stop-loss" value={totalStopLoss} disabled={false} onEdit={() => setShowTotalTargets(true)})
+              if totalTakeProfit !== null
+                ExitTargetChip(kind="take-profit" value={totalTakeProfit} disabled={false} onEdit={() => setShowTotalTargets(true)})
+          else
+            button(
+              ~ type="button"
+              ~ className={cn("pos-exit-button flex min-h-12 max-w-full w-36! flex-col items-center justify-center hover:bg-(--border) bg-(--border)/80 hover:brightness-125! transition-all duration-200 ease-out active:scale-97 border border-transparent hover:border-(--text-muted)/50 rounded-[1px] disabled:opacity-50", open.totalExitTargets && "is-active border-(--border)!")}
+              ~ aria-label={open.totalExitTargets ? "Edit total take profit and stop loss" : "Set total take profit and stop loss"}
+              ~ aria-haspopup="dialog"
+              ~ disabled={open.loading || closing !== null || (open.rows.length === 0 && !open.totalExitTargets)}
+              ~ onClick={() => setShowTotalTargets(true)}
+              ~ )
+
+              img(src="/tpsl.svg" className="h-12 w-18" alt="")
+        .pos-stat(className='sm:col-span-2! flex! flex-col! items-center!')
+          span Total PnL
+          strong(title="Estimated combined PnL at market after fees" className={totalPnl === null ? "" : totalPnl >= 0 ? "is-up" : "is-down opacity-90"}) #{usd(totalPnl, true)}
+
+      div(className='border-b border-(--border) border-dashed lg:py-6.5!')
+        if (!open.loading && open.rows.length > 0) || closing === "all"
+          button.pos-close.pos-close-all(
+            ~ className={cn("portrait:h-14! portrait:w-full h-16! w-54 rounded-[1px]!", confirming && "is-confirming text-white!")}
+            ~ type="button"
+            ~ disabled={closing !== null}
+            ~ onClick={closeAll}
+            ~ onBlur={() => setConfirmMode(null)}
+            ~ onKeyDown={(event: KeyboardEvent) => {
+              ~ if (event.key === "Escape") setConfirmMode(null);
+              ~ if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+            ~ }}
+            ~ )
+            | #{closing === "all" ? "Closing positions…" : confirming ? "Confirm close all" : "Close all Positions"}
+
+    if error
+      p.sim-error(role="alert") #{error}
+    if closing === "all"
+      p.sim-mode(role="status") Closing open positions at market…
+    if bulkResult
+      .pos-bulk-result(role="status")
+        if bulkResult.closed > 0
+          p(className={cn("sim-result", bulkResult.realized >= 0 ? "is-up" : "is-down")})
+            | Closed #{bulkResult.closed} #{bulkResult.closed === 1 ? "position" : "positions"} · #{usd(bulkResult.realized, true)} realized PnL
+        elseif bulkResult.failures.length === 0
+          p.sim-mode No positions were open.
+        if bulkResult.failures.length > 0
+          .pos-bulk-errors
+            strong Could not close #{bulkResult.failures.length} #{bulkResult.failures.length === 1 ? "position" : "positions"}
+            ul
+              each failure in bulkResult.failures key failure.instId
+                li #{paperAsset(failure.instId, failure.instId).base} · #{failure.message}
+    if lastFill
+      p(className={cn("sim-result", lastFill.realized >= 0 ? "is-up" : "is-down")})
+        | Closed #{lastFill.side === "up" ? "Up" : "Down"} #{lastFill.leverage}× #{lastFill.base} at #{fmtPrice(lastFill.exit)} · #{usd(lastFill.realized, true)} (#{fmtPct((lastFill.realized / lastFill.margin) * 100)})
+
+    if open.loading
+      p.lp-grid-empty Loading positions…
+    else
+      .pos-list
+        each item in pricedRows key item.row.key
+          PaperPositionRow(
+            ~ row={item.row}
+            ~ mark={item.mark}
+            ~ exit={item.exit}
+            ~ pnl={item.pnl}
+            ~ busy={closing === item.row.key}
+            ~ disabled={closing !== null || confirming}
+            ~ onClose={close}
+            ~ onExitTargets={(row: OpenPositionRow) => setTarget({ key: row.key, openedAt: row.position.openedAt, mode: open.mode, kind: "exit" })}
+            ~ onFollowUp={(row: OpenPositionRow) => setTarget({ key: row.key, openedAt: row.position.openedAt, mode: open.mode, kind: "follow-up" })}
+            ~ )
+        empty
+          .pos-empty
+            p No open paper positions.
+            Link.lp-btn.lp-btn-ghost(to="/perps") Browse markets
+
+    if targetRow && target?.kind === "follow-up"
+      FollowUpOrderModal(row={targetRow} onSave={(order) => open.setFollowUpOrder(targetRow, order)} onClose={() => setTarget(null)})
+    elseif targetRow
+      PositionExitModal(row={targetRow} mode={open.mode} onSave={(targets) => open.setExitTargets(targetRow, targets)} onClose={() => setTarget(null)})
+    if showTotalTargets && !open.loading
+      PositionExitModal(total={{ targets: open.totalExitTargets, margin: totalMargin }} mode={open.mode} onSave={open.setTotalExitTargets} onClose={() => setShowTotalTargets(false)})

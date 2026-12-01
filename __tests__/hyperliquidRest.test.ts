@@ -3,7 +3,7 @@
 // merge, which failures are fatal vs skipped, malformed payloads, the
 // candle window, and the sparkline queue's burst/refill/cache rules.
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { fetchHlCandles, fetchHlPerps, fetchHlSparkline, hlInfo } from "@/lib/hyperliquid";
+import { fetchHlCandles, fetchHlPerps, fetchHlSparkline, fetchHlTradeHistory, hlInfo } from "@/lib/hyperliquid";
 
 type Body = { type: string; dex?: string; req?: Record<string, unknown> };
 type Reply = unknown | ((b: Body) => unknown);
@@ -46,6 +46,38 @@ describe("hlInfo", () => {
   it("POSTs JSON and turns HTTP errors into a readable error", async () => {
     routes.perpDexs = new Response("rate limited", { status: 429 });
     await expect(hlInfo({ type: "perpDexs" })).rejects.toThrow("Hyperliquid info perpDexs → HTTP 429");
+  });
+});
+
+describe("fetchHlTradeHistory", () => {
+  const wallet = "0x00000000000000000000000000000000000000AB";
+
+  it("orders perpetual fills newest first and keeps exchange PnL and fees separate", async () => {
+    const close = { tid: 4, coin: "xyz:SP500", px: "6200.5", sz: "0.3", time: 400, side: "A", startPosition: "0.5",
+      dir: "Close Long", fee: "0.035", builderFee: "0.01", feeToken: "USDC", closedPnl: "0" };
+    routes.userFills = [
+      { ...close, tid: 2, time: 200, coin: "BTC", side: "A", startPosition: "0", dir: "Open Short", fee: "-0.002" },
+      { ...close, tid: 5, time: 500, coin: "@107" },
+      { ...close, tid: 6, time: 600, coin: "PURR/USDC" },
+      close,
+      close,
+      { ...close, tid: 1, time: 100, coin: "ETH", side: "B", startPosition: "-2", dir: "Close Short", closedPnl: "2.5" },
+    ];
+
+    const fills = await fetchHlTradeHistory(wallet);
+    expect(calls).toEqual([{ type: "userFills", user: wallet.toLowerCase() }]);
+    expect(fills).toEqual([
+      { id: 4, coin: "xyz:SP500", time: 400, side: "sell", direction: "Close Long", price: 6200.5, size: 0.3, fee: 0.035, feeToken: "USDC", closedPnl: 0 },
+      { id: 2, coin: "BTC", time: 200, side: "sell", direction: "Open Short", price: 6200.5, size: 0.3, fee: -0.002, feeToken: "USDC", closedPnl: null },
+      { id: 1, coin: "ETH", time: 100, side: "buy", direction: "Close Short", price: 6200.5, size: 0.3, fee: 0.035, feeToken: "USDC", closedPnl: 2.5 },
+    ]);
+  });
+
+  it("distinguishes an unavailable history from an empty one", async () => {
+    routes.userFills = [];
+    await expect(fetchHlTradeHistory(wallet)).resolves.toEqual([]);
+    routes.userFills = { error: "unavailable" };
+    await expect(fetchHlTradeHistory(wallet)).rejects.toThrow(/Invalid Hyperliquid trade history/);
   });
 });
 

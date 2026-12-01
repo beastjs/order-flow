@@ -1,4 +1,4 @@
-import { HlStream, frameKey, hlCategory, hlChannels, hlChangePct, hlTickSz, splitHlCoin, subKey, toHlCoin, type HlAssetCtx, type HlCandle, type HlTrade } from "@/lib/hyperliquid";
+import { HlStream, frameKey, hlCategory, hlChannels, hlChangePct, hlTickSz, splitHlCoin, subKey, toHlCoin, type HlAssetCtx, type HlCandle, type HlOpenPosition, type HlTrade } from "@/lib/hyperliquid";
 
 class FakeWS {
   static instances: FakeWS[] = [];
@@ -66,6 +66,42 @@ describe("hyperliquid routing", () => {
 });
 
 describe("hyperliquid subscriptions", () => {
+  it("shares wallet-specific position snapshots across main and builder markets", () => {
+    const { ch, stream } = setup();
+    const wallet = "0x00000000000000000000000000000000000000ab";
+    const otherWallet = "0x00000000000000000000000000000000000000cd";
+    const frames: HlOpenPosition[][] = [];
+    const second: HlOpenPosition[][] = [];
+    const separate: HlOpenPosition[][] = [];
+    const channel = "allDexsClearinghouseState";
+    ch.openPositions(wallet, (positions) => frames.push(positions));
+    ch.openPositions(otherWallet, (positions) => separate.push(positions));
+    const ws = FakeWS.instances[0];
+    try {
+      ws.open();
+      const position = { entryPx: "100", marginUsed: "40", leverage: { value: 5 }, liquidationPx: "80", unrealizedPnl: "22", returnOnEquity: "0.5" };
+      ws.push({ channel, data: { user: wallet.toUpperCase(), clearinghouseStates: [
+        ["", { assetPositions: [{ position: { ...position, coin: "BTC", szi: "2", positionValue: "222" } }, { position: { ...position, coin: "ETH", szi: "0" } }] }],
+        ["xyz", { assetPositions: [{ position: { ...position, coin: "SP500", szi: "-1", positionValue: "111", liquidationPx: null, unrealizedPnl: "-11", returnOnEquity: "-0.25" } }] }],
+      ] } });
+      expect(frames[0]).toEqual([
+        { coin: "BTC", side: "up", size: 2, entry: 100, margin: 40, leverage: 5, mark: 111, liquidation: 80, pnl: 22, roe: 50 },
+        { coin: "xyz:SP500", side: "down", size: 1, entry: 100, margin: 40, leverage: 5, mark: 111, liquidation: undefined, pnl: -11, roe: -25 },
+      ]);
+      expect(separate).toHaveLength(0);
+
+      ch.openPositions(wallet, (positions) => second.push(positions));
+      expect(second).toEqual(frames);
+      expect(ws.ops()).toHaveLength(2);
+      ws.push({ channel, data: { user: wallet, clearinghouseStates: { "": { assetPositions: [] } } } });
+      expect(frames.at(-1)).toEqual([]);
+      expect(second.at(-1)).toEqual([]);
+      expect(separate).toHaveLength(0);
+    } finally {
+      stream.destroy();
+    }
+  });
+
   it("opens one socket, ref-counts listeners, subscribes once", () => {
     const { ch, stream } = setup();
     const a: number[] = [], b: number[] = [];

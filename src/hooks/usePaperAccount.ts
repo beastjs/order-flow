@@ -1,12 +1,20 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'octane'
-import type { FunctionReturnType } from 'convex/server'
-import { api } from '../../convex/_generated/api'
-import type { Id } from '../../convex/_generated/dataModel'
 import { convex, convexAuthStore } from '@/lib/convex/client'
-import { TAKER_FEE, paperStore, type ExitTargets, type FollowUpOrder, type PaperFill, type PaperPosition, type PaperSide } from '@/lib/paper/paper'
-import { convexErrorMessage, useConvexAuth, useConvexQuery } from './useConvex'
 import { fetchHlBookQuote } from '@/lib/hyperliquid/rest'
 import { hlPaperCoin, paperAsset } from '@/lib/paper/instruments'
+import {
+  TAKER_FEE,
+  paperStore,
+  type ExitTargets,
+  type FollowUpOrder,
+  type PaperFill,
+  type PaperPosition,
+  type PaperSide
+} from '@/lib/paper/paper'
+import { api } from '@@/convex/_generated/api'
+import type { Id } from '@@/convex/_generated/dataModel'
+import type { FunctionReturnType } from 'convex/server'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'octane'
+import { convexErrorMessage, useConvexAuth, useConvexQuery } from './useConvex'
 
 // ─── One paper account, two backends ─────────────────────────────
 // Signed in  → Convex: balance in `funds`, positions priced by the
@@ -135,7 +143,14 @@ export function usePaperAccount(instId: string): PaperAccount {
       closedByUsRef.current = doc._id
       try {
         const { realized, exit } = await convex!.action(api.positions.close, { positionId: doc._id })
-        const result: SimResult = { side: doc.side, leverage: doc.leverage, margin: doc.margin, exit, realized, liquidated: false }
+        const result: SimResult = {
+          side: doc.side,
+          leverage: doc.leverage,
+          margin: doc.margin,
+          exit,
+          realized,
+          liquidated: false
+        }
         return { result, error: null }
       } catch (e) {
         closedByUsRef.current = null
@@ -195,7 +210,10 @@ function practiceQuote(instId: string, quote: CloseQuote) {
   return coin ? fetchHlBookQuote(coin) : quote
 }
 
-async function closePracticePosition(position: PaperPosition, quote: CloseQuote): Promise<{ result: PaperFill | null; error: string | null }> {
+async function closePracticePosition(
+  position: PaperPosition,
+  quote: CloseQuote
+): Promise<{ result: PaperFill | null; error: string | null }> {
   try {
     const market = await practiceQuote(position.instId, quote)
     if (paperStore.get().positions[position.instId]?.openedAt !== position.openedAt) {
@@ -308,7 +326,10 @@ export function useOpenPositions(): OpenPositions {
       if (!doc) return { result: null, error: 'Position already closed.' }
       try {
         const { realized, exit } = await convex!.action(api.positions.close, { positionId: doc._id })
-        return { result: { side: doc.side, leverage: doc.leverage, margin: doc.margin, exit, realized, liquidated: false }, error: null }
+        return {
+          result: { side: doc.side, leverage: doc.leverage, margin: doc.margin, exit, realized, liquidated: false },
+          error: null
+        }
       } catch (e) {
         return { result: null, error: convexErrorMessage(e) }
       }
