@@ -37,6 +37,7 @@ import { ACTIVE_LIVE_STATUSES as OPEN_STATUSES, connectionForUser, personalAccou
 import {
   OkxApiError,
   ensureLongShortMode,
+  getIsolatedMaxLeverage,
   getIsolatedPositionSize,
   getOrder,
   isFinalState,
@@ -235,12 +236,15 @@ export const reserveOpen = internalMutation({
     ctVal: v.number(),
     estNotional: v.number(),
     connectionId: v.optional(v.id("okxConnections")),
+    connectionRevision: v.optional(v.string()),
   },
   returns: v.object({ orderId: v.id("liveOrders"), positionId: v.id("livePositions"), clOrdId: v.string(), submitBy: v.number() }),
   handler: async (ctx, a) => {
     const { user, cfg, connection } = await tradeAccess(ctx, !!a.connectionId);
-    if (connection?._id !== a.connectionId) throw new ConvexError("Your OKX connection changed. Review and submit the order again.");
-    if (a.leverage > cfg.maxLeverage) throw new ConvexError(`Max multiplier is ${cfg.maxLeverage}×.`);
+    if (connection?._id !== a.connectionId || connection?.iv !== a.connectionRevision) {
+      throw new ConvexError("Your OKX connection changed. Review and submit the order again.");
+    }
+    if (connection?.mode !== "live" && a.leverage > cfg.maxLeverage) throw new ConvexError(`Max multiplier is ${cfg.maxLeverage}×.`);
     if (a.estNotional > cfg.maxOrderUsd * 1.02) throw new ConvexError(`Max order size is $${cfg.maxOrderUsd}.`);
     if (await openLiveFor(ctx, user._id, a.instId, connection?._id)) throw new ConvexError(`You already have a live ${a.base} position on this account.`);
 
@@ -619,13 +623,23 @@ export const open = action({
     }
     if (!Number.isFinite(args.margin) || args.margin <= 0) throw new ConvexError("Invalid amount.");
     if (!Number.isInteger(args.leverage) || args.leverage < 1) throw new ConvexError("Invalid multiplier.");
-
-    const swap = await fetchSwap(args.instId);
-    const maxLev = Math.min(cfg.maxLeverage, swap.maxLeverage);
-    if (args.leverage > maxLev) throw new ConvexError(`Max multiplier for ${swap.base} is ${maxLev}×.`);
     const notional = args.margin * args.leverage;
     if (notional > cfg.maxOrderUsd) throw new ConvexError(`Max order size is $${cfg.maxOrderUsd} (amount × multiplier).`);
 
+    const swap = await fetchSwap(args.instId);
+    const account = connection ? await personalAccount(connection) : platformAccount(cfg);
+    const posSide = args.side === "up" ? "long" : "short";
+    const personalLive = connection?.mode === "live";
+    const maxLev = personalLive
+      ? await getIsolatedMaxLeverage(account, swap.instId, posSide).catch(() => {
+          throw new ConvexError("Could not verify the leverage limit with OKX. Try again.");
+        })
+      : Math.min(cfg.maxLeverage, swap.maxLeverage);
+    if (args.leverage > maxLev) {
+      throw new ConvexError(personalLive
+        ? `OKX allows up to ${maxLev}× for ${swap.base} ${posSide} orders on your account.`
+        : `Max multiplier for ${swap.base} is ${maxLev}×.`);
+    }
     const quote = await fetchQuote(args.instId);
     const price = args.side === "up" ? quote.ask : quote.bid;
     const sz = contractsForNotional(notional, price, swap);
@@ -636,7 +650,6 @@ export const open = action({
     // Margin follows the whole lots actually ordered, not the rounded-away remainder.
     const estNotional = Number(sz) * swap.ctVal * price;
     const margin = estNotional / args.leverage;
-    const account = connection ? await personalAccount(connection) : platformAccount(cfg);
 
     const r = await ctx.runMutation(internal.liveTrading.reserveOpen, {
       instId: swap.instId,
@@ -649,9 +662,9 @@ export const open = action({
       ctVal: swap.ctVal,
       estNotional,
       connectionId: connection?._id,
+      connectionRevision: connection?.iv,
     });
 
-    const posSide = args.side === "up" ? "long" : "short";
     try {
       await ensureLongShortMode(account);
       if (connection && await getIsolatedPositionSize(account, swap.instId, posSide) > 0) {

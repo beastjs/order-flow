@@ -16,7 +16,7 @@ export interface TradingConfig {
   maxOrderUsd: number;
   /** Max open notional per user across all live positions, USD. */
   maxUserNotionalUsd: number;
-  /** Platform cap on user leverage (also capped by the instrument's max). */
+  /** Leverage cap for the platform account and connected demo accounts. */
   maxLeverage: number;
   credentials: OkxCredentials | null;
 }

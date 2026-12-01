@@ -3,8 +3,9 @@ import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { action, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
 import { currentUser, requireUser } from "./lib/auth";
+import { isUsdtSwapId } from "./lib/okx";
 import { ACTIVE_LIVE_STATUSES, connectionForUser, encryptCredentials, personalAccount, personalTradingEnabled } from "./lib/okxCredentials";
-import { getAccountConfig, getAvailableUsdt, getIsolatedPositionFunding, tradingConfig } from "./lib/okxTrade";
+import { getAccountConfig, getAvailableUsdt, getIsolatedMaxLeverage, getIsolatedPositionFunding, tradingConfig } from "./lib/okxTrade";
 import schema, { okxConnectionFields, okxMode, side } from "./schema";
 
 export const status = query({
@@ -144,5 +145,21 @@ export const positionFunding = action({
     const { connection }: { connection: Doc<"okxConnections"> | null } = await ctx.runQuery(internal.okxConnections.readMine, {});
     if (!connection || connection.iv !== connectionRevision) throw new ConvexError("Your OKX connection changed.");
     return await getIsolatedPositionFunding(await personalAccount(connection));
+  },
+});
+
+export const leverageLimits = action({
+  args: { connectionRevision: v.string(), instId: v.string() },
+  returns: v.object({ up: v.number(), down: v.number() }),
+  handler: async (ctx, { connectionRevision, instId }): Promise<{ up: number; down: number }> => {
+    if (!isUsdtSwapId(instId)) throw new ConvexError("Unsupported instrument.");
+    const { connection }: { connection: Doc<"okxConnections"> | null } = await ctx.runQuery(internal.okxConnections.readMine, {});
+    if (connection?.mode !== "live" || connection.iv !== connectionRevision) throw new ConvexError("Your OKX Live connection changed.");
+    const account = await personalAccount(connection);
+    const [up, down] = await Promise.all([
+      getIsolatedMaxLeverage(account, instId, "long"),
+      getIsolatedMaxLeverage(account, instId, "short"),
+    ]).catch(() => { throw new ConvexError("Could not load leverage limits from OKX."); });
+    return { up, down };
   },
 });

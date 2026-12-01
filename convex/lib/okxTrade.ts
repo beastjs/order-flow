@@ -80,6 +80,14 @@ export async function getAvailableUsdt(account: OkxAccount): Promise<number> {
   return Math.max(0, available);
 }
 
+export async function getIsolatedMaxLeverage(account: OkxAccount, instId: string, posSide: "long" | "short"): Promise<number> {
+  const params = new URLSearchParams({ instType: "SWAP", mgnMode: "isolated", lever: "1", instId, ccy: "USDT", posSide });
+  const [estimate] = await privateCall<{ maxLever: string }>(account, "GET", `/api/v5/account/adjust-leverage-info?${params}`);
+  const maxLeverage = Math.floor(Number(estimate?.maxLever));
+  if (!Number.isSafeInteger(maxLeverage) || maxLeverage < 1) throw new Error("OKX did not return a leverage limit.");
+  return maxLeverage;
+}
+
 export async function getIsolatedPositionSize(account: OkxAccount, instId: string, posSide: "long" | "short"): Promise<number> {
   const rows = await privateCall<{ instId: string; posSide: string; mgnMode: string; pos: string }>(
     account, "GET", `/api/v5/account/positions?instId=${encodeURIComponent(instId)}`,
@@ -112,10 +120,13 @@ export async function ensureLongShortMode(account: OkxAccount): Promise<void> {
 }
 
 export async function setLeverage(account: OkxAccount, instId: string, lever: number, posSide: "long" | "short"): Promise<void> {
-  await privateCall(account, "POST", "/api/v5/account/set-leverage", {
+  const [setting] = await privateCall<{ lever: string }>(account, "POST", "/api/v5/account/set-leverage", {
     instId, lever: String(lever), mgnMode: account.personal ? "isolated" : "cross",
     ...(account.personal ? { posSide } : {}),
   });
+  if (account.personal && account.mode === "live" && Number(setting?.lever) !== lever) {
+    throw new Error(`OKX did not confirm ${lever}× leverage for this ${posSide} order.`);
+  }
 }
 
 export interface PlaceOrderArgs {

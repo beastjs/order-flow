@@ -62,7 +62,7 @@ setup
     span.sim-field-head
       strong Multiplier
       strong(className='text-(--tone)!') #{leverage}x
-    WakeSlider(showValue={false} val={leverage} max={maxLeverage} defaultValue={leverage} disabled={disabled || !onLeverageChange} onChange={onLeverageChange} ariaLabel="Multiplier" height={32} crestColor={side === 'up' ? 'var(--buy)' : 'var(--sell)'})
+    WakeSlider(showValue={false} val={leverage} min={1} max={maxLeverage} defaultValue={leverage} disabled={disabled || !onLeverageChange} onChange={onLeverageChange} ariaLabel="Multiplier" height={32} crestColor={side === 'up' ? 'var(--buy)' : 'var(--sell)'})
     // input.sim-range(
     //   ~ type="range"
     //   ~ aria-label="Multiplier"

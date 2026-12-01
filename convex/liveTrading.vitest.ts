@@ -28,6 +28,8 @@ function fakeOkx() {
     ask: 353.36,
     bid: 353.3,
     mark: 353.33,
+    isolatedLeverage: { long: "20", short: "20" },
+    appliedLeverage: "",
     /** What the next POST /trade/order does. */
     nextPlace: "fill" as "fill" | "reject" | "network" | "timeout",
     /** Fill details for the next filled order. */
@@ -54,11 +56,16 @@ function fakeOkx() {
     sent.push({ method, host: url.host, path, body, headers: Object.fromEntries(Object.entries((init?.headers as Record<string, string>) ?? {})) });
 
     if (url.pathname === "/api/v5/public/instruments") {
-      return ok([{ instId: AAPL, state: "live", settleCcy: "USDT", ctValCcy: "AAPL", instCategory: "3", lever: "20", ctVal: "1", lotSz: "0.01", minSz: "0.01", ruleType: "normal" }]);
+      const instId = url.searchParams.get("instId") ?? AAPL;
+      return ok([{ instId, state: "live", settleCcy: "USDT", ctValCcy: instId.split("-")[0], instCategory: instId === AAPL ? "3" : "1", lever: "20", ctVal: "1", lotSz: "0.01", minSz: "0.01", ruleType: "normal" }]);
     }
     if (url.pathname === "/api/v5/market/ticker") return ok([{ bidPx: String(state.bid), askPx: String(state.ask) }]);
     if (url.pathname === "/api/v5/public/mark-price") return ok([{ instId: AAPL, markPx: String(state.mark) }]);
     if (url.pathname === "/api/v5/account/config") return ok([{ posMode: state.posMode, perm: state.permissions, uid: state.accountUid, acctLv: state.accountLevel }]);
+    if (url.pathname === "/api/v5/account/adjust-leverage-info") {
+      const posSide = url.searchParams.get("posSide");
+      return ok(posSide === "long" || posSide === "short" ? [{ maxLever: state.isolatedLeverage[posSide] }] : []);
+    }
     if (url.pathname === "/api/v5/account/balance") {
       const demo = (init?.headers as Record<string, string>)["x-simulated-trading"] === "1";
       return ok([{ details: [{ ccy: "USDT", availBal: demo ? state.demoAvailable : state.liveAvailable }] }]);
@@ -72,7 +79,7 @@ function fakeOkx() {
     }
     if (url.pathname === "/api/v5/account/set-leverage") {
       if (state.preparationDelayMs) vi.setSystemTime(Date.now() + state.preparationDelayMs);
-      return ok([{}]);
+      return ok([{ lever: state.appliedLeverage || body.lever }]);
     }
     if (url.pathname === "/api/v5/trade/order" && method === "POST") {
       if (state.nextPlace === "network") throw new TypeError("fetch failed");
@@ -113,6 +120,7 @@ beforeEach(() => {
   });
   delete process.env.OKX_TRADING_ACCESS;
   delete process.env.OKX_MAX_ORDER_USD;
+  vi.stubEnv("OKX_MAX_LEVERAGE", undefined);
   vi.stubEnv("OKX_USER_KEY_ENCRYPTION_KEY", undefined);
 });
 afterEach(() => {
@@ -166,6 +174,7 @@ describe("My OKX", () => {
     const { user, admin, userId, fundsRow } = await setup(0);
     await user.action(api.okxConnections.connect, demo);
     const { connection } = await user.query(api.okxConnections.status, {});
+    await expect(user.action(api.liveTrading.open, { ...order, margin: 4, leverage: 11, connectionRevision: connection!.revision })).rejects.toThrow(/Max multiplier for AAPL is 10×/);
     const opened = await user.action(api.liveTrading.open, { ...order, connectionRevision: connection!.revision });
     expect(opened.outcome).toBe("filled");
     expect(okx.placed()[0]).toMatchObject({
@@ -200,6 +209,63 @@ describe("My OKX", () => {
     expect((await user.query(api.okxConnections.status, {})).connection).toBeNull();
     const { page } = await user.query(api.liveTrading.history, { paginationOpts: { numItems: 5, cursor: null } });
     expect(page).toMatchObject([{ _id: opened.positionId, status: "closed", okxMode: "demo" }]);
+  });
+
+  it.each([50, 100])("accepts %i× from OKX for the owner's live account", async (leverage) => {
+    const { user } = await setup(0);
+    okx.state.isolatedLeverage.long = String(leverage);
+    await user.action(api.okxConnections.connect, { ...keys, mode: "live" });
+    const { connection } = await user.query(api.okxConnections.status, {});
+    const args = { ...order, margin: 4, leverage, connectionRevision: connection!.revision };
+
+    await expect(user.action(api.liveTrading.open, { ...args, leverage: leverage + 1 })).rejects.toThrow(`OKX allows up to ${leverage}× for AAPL long orders`);
+    await expect(user.action(api.liveTrading.open, { ...args, margin: 11 })).rejects.toThrow(/Max order size/);
+    expect(okx.sent.every((req) => req.method === "GET")).toBe(true);
+
+    await expect(user.action(api.liveTrading.open, args)).resolves.toMatchObject({ outcome: "filled" });
+    expect(okx.sent.find((req) => req.path === "/api/v5/account/set-leverage")).toMatchObject({
+      body: { instId: AAPL, lever: String(leverage), mgnMode: "isolated", posSide: "long" },
+      headers: { "OK-ACCESS-KEY": keys.key },
+    });
+    expect(okx.placed()[0].headers["x-simulated-trading"]).toBeUndefined();
+    expect(await user.query(api.liveTrading.personalPositions, {})).toMatchObject([{ leverage, okxMode: "live", status: "open" }]);
+  });
+
+  it("reads signed limits by direction and rechecks the selected side before submitting", async () => {
+    const { user, admin } = await setup(0);
+    const instId = "ETH-USDT-SWAP";
+    okx.state.isolatedLeverage = { long: "100", short: "50" };
+    await user.action(api.okxConnections.connect, { ...keys, mode: "live" });
+    const { connection } = await user.query(api.okxConnections.status, {});
+    const args = { instId, connectionRevision: connection!.revision };
+    const requestCount = okx.sent.length;
+    await expect(admin.action(api.okxConnections.leverageLimits, args)).rejects.toThrow(/connection changed/i);
+    await expect(user.action(api.okxConnections.leverageLimits, { ...args, instId: "ETH-USD-SWAP" })).rejects.toThrow(/Unsupported instrument/);
+    expect(okx.sent).toHaveLength(requestCount);
+
+    await expect(user.action(api.okxConnections.leverageLimits, args)).resolves.toEqual({ up: 100, down: 50 });
+    for (const posSide of ["long", "short"]) {
+      const req = okx.sent.find(({ path }) => path.endsWith(`&posSide=${posSide}`))!;
+      expect(req).toMatchObject({
+        method: "GET", host: "openapi.okx.com",
+        path: `/api/v5/account/adjust-leverage-info?instType=SWAP&mgnMode=isolated&lever=1&instId=${instId}&ccy=USDT&posSide=${posSide}`,
+        headers: { "OK-ACCESS-KEY": keys.key },
+      });
+    }
+
+    okx.state.isolatedLeverage.long = "10";
+    await expect(user.action(api.liveTrading.open, { ...order, ...args, leverage: 100, margin: 4 })).rejects.toThrow(/OKX allows up to 10× for ETH long orders/);
+    okx.state.isolatedLeverage.long = "";
+    await expect(user.action(api.okxConnections.leverageLimits, args)).rejects.toThrow(/Could not load leverage limits/);
+    await expect(user.action(api.liveTrading.open, { ...order, ...args, margin: 4 })).rejects.toThrow(/Could not verify the leverage limit/);
+    expect(okx.sent.every((req) => req.method === "GET")).toBe(true);
+    okx.state.isolatedLeverage.long = "100";
+    okx.state.appliedLeverage = "10";
+    await expect(user.action(api.liveTrading.open, { ...order, ...args, leverage: 100, margin: 4 })).resolves.toMatchObject({
+      outcome: "rejected", error: expect.stringMatching(/OKX did not confirm 100×/),
+    });
+    expect(okx.placed()).toHaveLength(0);
+    expect(await user.query(api.liveTrading.personalPositions, {})).toEqual([]);
   });
 
   it("reads accrued funding with the connected demo key and its current revision", async () => {

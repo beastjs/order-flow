@@ -31,9 +31,11 @@ export interface OkxSwap {
   ruleType: string;
 }
 
+export const isUsdtSwapId = (instId: string) => /^[A-Z0-9]{1,20}-USDT-SWAP$/.test(instId);
+
 /** A live USDT-margined perpetual, or throw. */
 export async function fetchSwap(instId: string): Promise<OkxSwap> {
-  if (!/^[A-Z0-9]{1,20}-USDT-SWAP$/.test(instId)) throw new Error("Unsupported instrument.");
+  if (!isUsdtSwapId(instId)) throw new Error("Unsupported instrument.");
   const [row] = await get<Record<string, string>>(
     `/api/v5/public/instruments?instType=SWAP&instId=${encodeURIComponent(instId)}`,
   );

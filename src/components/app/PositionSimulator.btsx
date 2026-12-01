@@ -3,6 +3,7 @@ import type { OkxTicker } from "@/lib/okx";
 import { MAINT_MARGIN, TAKER_FEE, estimateNetClosePnl, liquidationPrice, metrics, openPosition, type PaperSide } from "@/lib/paper/math";
 import { maxMargin, usePaperAccount, type SimResult } from "@/hooks/usePaperAccount";
 import type { LiveAccount, TradeMode, useOkxConnection } from "@/hooks/useLiveAccount";
+import { useOkxLeverageLimits } from "@/hooks/useOkxLeverageLimits";
 import { useOkxPositionFunding } from "@/hooks/useOkxPositionFunding";
 import { usePaperQuotes } from "@/hooks/usePaperQuotes";
 import { fmtPct, fmtPrice, fmtSize, fmtUsd as usd } from "./assetFormat";
@@ -39,11 +40,14 @@ setup
   );
   const funding = personalPosition ? fundingFor(personalPosition) : undefined;
   const closeQuote = usePaperQuotes(position ? [instId] : [], 500)(instId);
-  const effMaxLeverage = isLive ? Math.max(1, Math.min(maxLeverage, liveCfg?.maxLeverage ?? 1)) : maxLeverage;
+  const personalLive = isPersonal && connection?.mode === "live";
+  const { limits, refreshLimits } = useOkxLeverageLimits(instId, personalLive && !position ? connection.revision : undefined);
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const [exitTargetKey, setExitTargetKey] = useState<string | null>(null);
   const paperPositionKey = isLive ? null : account.positionKey;
   const [side, setSide] = useState<PaperSide>("up");
+  const effMaxLeverage = personalLive ? limits?.[side] ?? 1 : isLive ? Math.max(1, Math.min(maxLeverage, liveCfg?.maxLeverage ?? 1)) : maxLeverage;
+  const leverageReady = !personalLive || Boolean(limits);
   const [amount, setAmount] = useState(0);
   // Keep the default until the user enters or scrubs an amount.
   const touched = useRef(false);
@@ -51,15 +55,16 @@ setup
     touched.current = true;
     setAmount(value);
   };
-  const [leverage, setLeverage] = useState(Math.min(10, maxLeverage));
+  const [selectedLeverage, setLeverage] = useState(Math.min(10, maxLeverage));
+  const leverage = Math.min(Math.max(1, selectedLeverage), effMaxLeverage);
   const [error, setError] = useState<string | null>(null);
   const [lastFill, setLastFill] = useState<SimResult | null>(null);
   const [closedExternally, setClosedExternally] = useState(false);
   const [busy, setBusy] = useState<"open" | "close" | "reset" | null>(null);
 
   useEffect(() => {
-    setLeverage((l) => Math.min(Math.max(1, l), effMaxLeverage));
-  }, [effMaxLeverage]);
+    if (leverageReady) setLeverage((l) => Math.min(Math.max(1, l), effMaxLeverage));
+  }, [effMaxLeverage, leverageReady]);
 
   // Switching venue: drop any pending confirmation and stale result.
   useEffect(() => {
@@ -112,7 +117,7 @@ setup
     }
   };
   const submit = () => {
-    if (!openAllowed || !preview || overBalance || available === null || busy !== null || inFlight) return;
+    if (!openAllowed || !leverageReady || !preview || overBalance || available === null || busy !== null || inFlight) return;
     // Real money: first tap shows exactly what will be sent; second tap sends it.
     if (isLive && !confirming) {
       setConfirmation(confirmationKey);
@@ -124,6 +129,8 @@ setup
       if (!err) {
         setLastFill(null);
         setClosedExternally(false);
+      } else if (personalLive) {
+        refreshLimits();
       }
       return err;
     });
@@ -151,9 +158,9 @@ setup
   // Default the amount to 10% of what's available once the balance is known
   // (and again after signing in/out or switching venue), unless the user typed one.
   useEffect(() => {
-    if (available === null || touched.current) return;
+    if (available === null || !leverageReady || touched.current) return;
     setAmount(Math.floor((affordable ?? 0) * 0.1));
-  }, [available === null, account.mode, venue]);
+  }, [available === null, leverageReady, account.mode, venue]);
 
   useEffect(() => {
     if (available !== null) setAmount((value) => Math.min(value, amountLimit));
@@ -243,6 +250,12 @@ section.sim#content(data-side={position?.side ?? side} data-mode={isLive ? "live
           .sim-risk-bar(style={{ width: `${(live?.safety ?? 0) * 100}%` }} data-danger={live && live.safety < 0.25 ? "1" : "0"})
       button.sim-submit.sim-close(type="button" disabled={busy !== null || inFlight || (isPersonal ? !openAllowed : !live || (!isLive && !exitFor(position.side)))} onClick={close})
         | #{busy === "close" || liveAcct.status === "closing" ? (isLive ? "Closing on OKX…" : "Closing…") : `Close position` }
+  elseif personalLive && limits === null
+    fragment
+      p.sim-error(role="alert") Could not load leverage limits from OKX.
+      button.sim-chip(type="button" onClick={refreshLimits}) Retry
+  elseif !leverageReady
+    .sim-loading(role="status") Loading OKX leverage limits…
   else
     .sim-form
       PositionOrderControls(
