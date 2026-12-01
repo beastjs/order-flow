@@ -1,7 +1,7 @@
 import { expect, it, spyOn } from "bun:test";
 import { createWalletClient, custom } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { authorizeHlTrading, checkHlOrder, hasHlTradingSession, hasPendingHlOrder, HlAccountNotActivatedError, hlIocLimit, reviewHlOrder, submitHlOrder } from "@/lib/hyperliquid/trading";
+import { authorizeHlTrading, checkHlOrder, fetchHlExitTargets, hasHlTradingSession, hasPendingHlOrder, HlAccountNotActivatedError, hlIocLimit, reviewHlOrder, saveHlExitTargets, submitHlOrder } from "@/lib/hyperliquid/trading";
 
 function injectedWallet(owner: ReturnType<typeof privateKeyToAccount>) {
   return createWalletClient({
@@ -106,6 +106,82 @@ it("authorizes an agent, submits the reviewed builder order, and reconciles a ti
     expect(actions).toHaveLength(3);
     await expect(checkHlOrder(owner.address, coin)).resolves.toContain("#5");
     expect(hasPendingHlOrder(owner.address, coin)).toBe(false);
+  } finally {
+    fetchMock.mockRestore();
+  }
+});
+
+it("reads, sets, edits, and removes only this app's reduce-only position triggers on a builder market", async () => {
+  const owner = privateKeyToAccount(generatePrivateKey());
+  const market = { coin: "xyz:TEST", entry: 100, size: 2, side: "up" as const };
+  const actions: Record<string, unknown>[] = [];
+  const orderData = { coin: "TEST", isPositionTpsl: true, isTrigger: true, reduceOnly: true, side: "A" };
+  const resting = new Map<number, object>([[1, { ...orderData, oid: 1, orderType: "Stop Market", triggerPx: "80", cloid: null }]]);
+  let size = "2";
+  let nextOid = 2;
+  type Trigger = { c: string; t: { trigger: { triggerPx: string; tpsl: "sl" | "tp" } } };
+  const toResting = (order: Trigger, oid: number) => ({ ...orderData, oid, triggerPx: order.t.trigger.triggerPx,
+    orderType: order.t.trigger.tpsl === "sl" ? "Stop Market" : "Take Profit Market", cloid: order.c });
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (String(input).endsWith("/exchange")) {
+      const action = body.action;
+      actions.push(action);
+      if (action.type === "order") {
+        const statuses = action.orders.map((order: Trigger) => {
+          const oid = nextOid++;
+          resting.set(oid, toResting(order, oid));
+          return { resting: { oid } };
+        });
+        return Response.json({ status: "ok", response: { type: "order", data: { statuses } } });
+      }
+      if (action.type === "modify") resting.set(action.oid, toResting(action.order, action.oid));
+      if (action.type === "cancel") {
+        for (const { o } of action.cancels) resting.delete(o);
+        return Response.json({ status: "ok", response: { type: "cancel", data: { statuses: ["success"] } } });
+      }
+      return Response.json({ status: "ok", response: { type: "default" } });
+    }
+    switch (body.type) {
+      case "userRole": return Response.json({ role: "user" });
+      case "perpDexs": return Response.json([null, { name: "xyz" }]);
+      case "meta": return Response.json({ universe: [{ name: "TEST", szDecimals: 2 }] });
+      case "l2Book": return Response.json({ coin: market.coin, time: Date.now(), levels: [[{ px: "100" }], [{ px: "101" }]] });
+      case "clearinghouseState": return Response.json({ assetPositions: [{ position: { coin: "TEST", szi: size, entryPx: "100", positionValue: "200" } }] });
+      case "activeAssetData": return Response.json({ leverage: { type: "isolated", value: 10 } });
+      case "frontendOpenOrders":
+        expect(body).toMatchObject({ user: owner.address.toLowerCase(), dex: "xyz" });
+        return Response.json([...resting.values()]);
+      default: throw new Error(`Unexpected info type ${body.type}`);
+    }
+  });
+  try {
+    const walletCurrent = async () => true;
+    const read = () => fetchHlExitTargets(owner.address, [market]);
+    const write = (stopLoss: number | null, takeProfit: number | null, wallet = walletCurrent) =>
+      saveHlExitTargets(owner.address, market, { stopLoss, takeProfit }, wallet);
+    await authorizeHlTrading(owner.address, injectedWallet(owner));
+    expect(await read()).toEqual({ [market.coin]: { stopLoss: null, takeProfit: null } });
+    await expect(write(101, 110)).rejects.toThrow(/Stop loss must be below/);
+    await expect(write(90, 110, async () => false)).rejects.toThrow(/wallet changed/);
+    expect(actions).toHaveLength(1);
+    await write(90, 110);
+    expect(actions[1]).toMatchObject({ grouping: "positionTpsl", orders: [
+      { a: 110000, b: false, s: "0", r: true, t: { trigger: { triggerPx: "90", isMarket: true, tpsl: "sl" } } },
+      { a: 110000, b: false, s: "0", r: true, t: { trigger: { triggerPx: "110", isMarket: true, tpsl: "tp" } } },
+    ] });
+    expect(await read()).toEqual({ [market.coin]: { stopLoss: 90, takeProfit: 110 } });
+    await write(92, null);
+    expect(actions.slice(2)).toMatchObject([
+      { type: "modify", oid: 2, order: { r: true, t: { trigger: { triggerPx: "92" } } } },
+      { type: "cancel", cancels: [{ a: 110000, o: 3 }] },
+    ]);
+    expect(resting.has(1)).toBe(true);
+    expect(await read()).toEqual({ [market.coin]: { stopLoss: 92, takeProfit: null } });
+    size = "1";
+    await expect(write(null, null)).rejects.toThrow(/position changed/);
+    await expect(reviewHlOrder(owner.address, market.coin, { close: true, expected: market })).rejects.toThrow(/position changed/);
+    expect(actions).toHaveLength(4);
   } finally {
     fetchMock.mockRestore();
   }

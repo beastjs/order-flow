@@ -15,29 +15,31 @@
 // ============================================================
 
 import { ConvexError, v } from "convex/values";
-import { paginationOptsValidator, paginationResultValidator } from "convex/server";
+import { paginationOptsValidator, paginationResultValidator, type FunctionReturnType } from "convex/server";
 import {
   action,
   internalAction,
   internalMutation,
   internalQuery,
+  mutation,
   query,
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { ActionCtx, MutationCtx, QueryCtx } from "./_generated/server";
-import schema, { category, liveOrderKind, livePositionStatus, side } from "./schema";
+import schema, { category, exitTargetFields, liveOrderKind, livePositionStatus, side } from "./schema";
 import { currentUser, isAdmin, requireUser } from "./lib/auth";
 import { writeLog } from "./lib/log";
 import { syncAssetPositionCounts } from "./lib/positionCounts";
 import { getUsdFunds } from "./funds";
-import { fetchAllMarks, fetchQuote, fetchSwap } from "./lib/okx";
+import { fetchAllMarks, fetchQuote, fetchSwap, fetchSwapQuotes } from "./lib/okx";
 import { contractsForNotional, subtractSz, type OkxAccount } from "./lib/okxTradeCore";
 import { ACTIVE_LIVE_STATUSES as OPEN_STATUSES, connectionForUser, personalAccount, personalTradingEnabled } from "./lib/okxCredentials";
 import {
   OkxApiError,
   ensureLongShortMode,
   getIsolatedMaxLeverage,
+  getIsolatedPositionFunding,
   getIsolatedPositionSize,
   getOrder,
   isFinalState,
@@ -48,7 +50,7 @@ import {
   type OkxOrderState,
   type PlaceOrderArgs,
 } from "./lib/okxTrade";
-import { liquidationPrice, type PaperPosition } from "../src/lib/paper/math";
+import { estimateNetClosePnl, liquidationPrice, targetReached, validateTotalExitTargets, type PaperPosition } from "../src/lib/paper/math";
 
 /** Reserve 0.1% of notional for the fee (OKX taker is 0.05% at the base tier). */
 const FEE_RESERVE_RATE = 0.001;
@@ -309,13 +311,14 @@ export const reserveOpen = internalMutation({
 
 /** Mark a position closing and record the reduce-only order before sending it. */
 export const reserveClose = internalMutation({
-  args: { positionId: v.id("livePositions"), kind: liveOrderKind, asOwner: v.boolean() },
+  args: { positionId: v.id("livePositions"), kind: liveOrderKind, asOwner: v.boolean(),
+    expectedTargets: v.optional(v.object({ ...exitTargetFields, setAt: v.number(), contractsSz: v.string() })) },
   returns: v.union(
     v.null(),
     v.object({ orderId: v.id("liveOrders"), clOrdId: v.string(), instId: v.string(), side, sz: v.string(), submitBy: v.number(),
       userId: v.id("users"), connectionId: v.optional(v.id("okxConnections")) }),
   ),
-  handler: async (ctx, { positionId, kind, asOwner }) => {
+  handler: async (ctx, { positionId, kind, asOwner, expectedTargets }) => {
     const p = await ctx.db.get("livePositions", positionId);
     if (asOwner) {
       const user = await requireUser(ctx);
@@ -325,10 +328,18 @@ export const reserveClose = internalMutation({
       if (asOwner) throw new Error("This position is not open (it may be opening or already closing).");
       return null;
     }
+    if (expectedTargets && (p.contractsSz !== expectedTargets.contractsSz || p.exitTargets?.setAt !== expectedTargets.setAt ||
+      p.exitTargets.stopLoss !== expectedTargets.stopLoss || p.exitTargets.takeProfit !== expectedTargets.takeProfit)) return null;
     if (p.okxConnectionId) {
       if (kind === "liquidation") return null;
       if (!personalTradingEnabled()) throw new ConvexError("Trading with your own OKX account is unavailable.");
-    } else if (!tradingConfig().mode) throw new Error("Real-order trading is not enabled.");
+    } else {
+      const { mode } = tradingConfig();
+      if (!mode || (p.okxMode && p.okxMode !== mode)) {
+        if (asOwner) throw new ConvexError("The OKX platform account environment no longer matches this position.");
+        return null;
+      }
+    }
     await ctx.db.patch("livePositions", positionId, { status: "closing" });
     await syncAssetPositionCounts(ctx, p.instId, p.userId);
     const clOrdId = newClOrdId(kind === "liquidation" ? "l" : "c");
@@ -717,36 +728,112 @@ export const close = action({
     if (!(await ctx.auth.getUserIdentity())) throw new Error("Not signed in.");
     const r = await ctx.runMutation(internal.liveTrading.reserveClose, { positionId, kind: "close", asOwner: true });
     if (!r) throw new Error("This position is not open.");
-    const posSide = r.side === "up" ? "long" : "short";
-    let account: OkxAccount;
-    try {
-      account = await accountForOrder(ctx, r.userId, r.connectionId);
-      if (account.personal) {
-        await ensureLongShortMode(account);
-        const exchangeSize = await getIsolatedPositionSize(account, r.instId, posSide);
-        if (exchangeSize === 0) {
-          const settled: boolean = await ctx.runMutation(internal.liveTrading.settleExternalClose, { orderId: r.orderId });
-          if (!settled) throw new Error("The position changed while checking OKX. Refresh and try again.");
-          return { positionId, outcome: "closed_externally", error: null, realized: null, exit: null };
-        }
-        if (exchangeSize !== Number(r.sz)) throw new Error("Your position size changed on OKX. Close the remaining position in OKX, then return here to update CFX.");
+    return await closeAtMarket(ctx, positionId, r);
+  },
+});
+
+async function closeAtMarket(ctx: ActionCtx, positionId: Id<"livePositions">, r: NonNullable<FunctionReturnType<typeof internal.liveTrading.reserveClose>>): Promise<OrderResult> {
+  const posSide = r.side === "up" ? "long" : "short";
+  let account: OkxAccount;
+  try {
+    account = await accountForOrder(ctx, r.userId, r.connectionId);
+    if (account.personal) {
+      await ensureLongShortMode(account);
+      const exchangeSize = await getIsolatedPositionSize(account, r.instId, posSide);
+      if (exchangeSize === 0) {
+        const settled: boolean = await ctx.runMutation(internal.liveTrading.settleExternalClose, { orderId: r.orderId });
+        if (!settled) throw new Error("The position changed while checking OKX. Refresh and try again.");
+        return { positionId, outcome: "closed_externally", error: null, realized: null, exit: null };
       }
-    } catch (e) {
-      const reason = e instanceof Error ? e.message : "Could not read the OKX position.";
-      await ctx.runMutation(internal.liveTrading.rejectOrder, { orderId: r.orderId, reason, status: "rejected" });
-      return { positionId, outcome: "rejected", error: reason, realized: null, exit: null };
+      if (exchangeSize !== Number(r.sz)) throw new Error("Your position size changed on OKX. Close the remaining position in OKX, then return here to update CFX.");
     }
-    const { outcome, error } = await sendAndSettle(ctx, account, r.orderId, {
-      instId: r.instId,
-      side: r.side === "up" ? "sell" : "buy",
-      posSide,
-      sz: r.sz,
-      clOrdId: r.clOrdId,
-      reduceOnly: true,
-      submitBy: r.submitBy,
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : "Could not read the OKX position.";
+    await ctx.runMutation(internal.liveTrading.rejectOrder, { orderId: r.orderId, reason, status: "rejected" });
+    return { positionId, outcome: "rejected", error: reason, realized: null, exit: null };
+  }
+  const { outcome, error } = await sendAndSettle(ctx, account, r.orderId, {
+    instId: r.instId,
+    side: r.side === "up" ? "sell" : "buy",
+    posSide,
+    sz: r.sz,
+    clOrdId: r.clOrdId,
+    reduceOnly: true,
+    submitBy: r.submitBy,
+  });
+  const after = outcome === "filled" ? await ctx.runQuery(internal.liveTrading.getPosition, { positionId }) : null;
+  return { positionId, outcome, error, realized: after?.realized ?? null, exit: after?.exit ?? null };
+}
+
+export const setExitTargets = mutation({
+  args: { positionId: v.id("livePositions"), ...exitTargetFields },
+  returns: v.null(),
+  handler: async (ctx, { positionId, ...targets }) => {
+    const user = await requireUser(ctx);
+    const p = await ctx.db.get("livePositions", positionId);
+    if (p?.userId !== user._id || p.status !== "open") throw new ConvexError("Open OKX position not found.");
+    const issue = validateTotalExitTargets(targets);
+    if (issue) throw new ConvexError(issue);
+    await ctx.db.patch("livePositions", positionId, {
+      exitTargets: targets.stopLoss === null && targets.takeProfit === null ? undefined : { ...targets, setAt: Date.now() },
     });
-    const after = outcome === "filled" ? await ctx.runQuery(internal.liveTrading.getPosition, { positionId }) : null;
-    return { positionId, outcome, error, realized: after?.realized ?? null, exit: after?.exit ?? null };
+    return null;
+  },
+});
+
+export const exitTargetPage = internalQuery({
+  args: { paginationOpts: paginationOptsValidator, checkedAt: v.number() },
+  returns: paginationResultValidator(schema.doc("livePositions")),
+  handler: async (ctx, { paginationOpts, checkedAt }) =>
+    await ctx.db.query("livePositions")
+      .withIndex("by_status_and_exitTargets_setAt", (q) => q.eq("status", "open").gt("exitTargets.setAt", undefined).lte("exitTargets.setAt", checkedAt))
+      .paginate(paginationOpts),
+});
+
+export const sweepExitTargets = internalAction({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx): Promise<null> => {
+    const checkedAt = Date.now();
+    let cursor: string | null = null;
+    let quotes: Awaited<ReturnType<typeof fetchSwapQuotes>> | undefined;
+    const fundingByAccount = new Map<Id<"okxConnections">, Awaited<ReturnType<typeof getIsolatedPositionFunding>> | null>();
+    do {
+      const page: FunctionReturnType<typeof internal.liveTrading.exitTargetPage> = await ctx.runQuery(
+        internal.liveTrading.exitTargetPage, { checkedAt, paginationOpts: { cursor, numItems: 20 } },
+      );
+      if (page.page.length > 0) quotes ??= await fetchSwapQuotes();
+      for (const p of page.page) {
+        const quote = quotes?.get(p.instId);
+        if (!quote || !p.exitTargets) continue;
+        let funding = 0;
+        if (p.okxConnectionId) {
+          if (!fundingByAccount.has(p.okxConnectionId)) {
+            const rows = await accountForOrder(ctx, p.userId, p.okxConnectionId).then(getIsolatedPositionFunding).catch(() => null);
+            fundingByAccount.set(p.okxConnectionId, rows);
+          }
+          const match = fundingByAccount.get(p.okxConnectionId)?.find((row) =>
+            row.instId === p.instId && row.side === p.side && row.contracts === Number(p.contractsSz));
+          if (!match) continue;
+          funding = match.funding;
+        }
+        const venue = p.okxConnectionId ? "personal" : "live";
+        const pnl = estimateNetClosePnl(p, quote, venue, funding);
+        if (pnl === null || !targetReached(p.exitTargets, pnl)) continue;
+        try {
+          const currentPnl = estimateNetClosePnl(p, await fetchQuote(p.instId), venue, funding);
+          if (currentPnl === null || !targetReached(p.exitTargets, currentPnl)) continue;
+          const r = await ctx.runMutation(internal.liveTrading.reserveClose, { positionId: p._id, kind: "close", asOwner: false,
+            expectedTargets: { ...p.exitTargets, contractsSz: p.contractsSz },
+          });
+          if (r) await closeAtMarket(ctx, p._id, r);
+        } catch (error) {
+          console.error("OKX exit target", p._id, error);
+        }
+      }
+      cursor = page.isDone ? null : page.continueCursor;
+    } while (cursor !== null);
+    return null;
   },
 });
 

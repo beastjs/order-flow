@@ -239,6 +239,7 @@ export default defineSchema({
     /** Actual opening fee paid on OKX (positive). */
     openFee: v.number(),
     status: livePositionStatus,
+    exitTargets: v.optional(v.object({ ...exitTargetFields, setAt: v.number() })),
     exit: v.optional(v.number()),
     closeFee: v.optional(v.number()),
     /** Net PnL after both fees (what the user gained/lost). */
@@ -253,6 +254,7 @@ export default defineSchema({
     .index("by_userId_and_okxConnectionId_and_instId_and_status", ["userId", "okxConnectionId", "instId", "status"])
     .index("by_okxConnectionId_and_status", ["okxConnectionId", "status"])
     .index("by_okxConnectionId_and_status_and_instId", ["okxConnectionId", "status", "instId"])
+    .index("by_status_and_exitTargets_setAt", ["status", "exitTargets.setAt"])
     .index("by_status_and_instId", ["status", "instId"]),
 
   // Every order sent (or about to be sent) to OKX. Written BEFORE placement

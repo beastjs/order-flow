@@ -9,9 +9,10 @@ import ExitTargetField, { MAX_EXIT_TARGET } from "./ExitTargetField.btsx";
 module
   type ExitScope = { row: OpenPositionRow; total?: never } | { row?: never; total: { targets: ExitTargets | null; margin: number } };
 
-props { row, total, mode, onSave, onClose }: ExitScope & { mode: "cloud" | "local"; onSave: (targets: ExitTargets) => Promise<string | null>; onClose: () => void }
+props { row, total, mode, okx, onSave, onClose }: ExitScope & { mode: "cloud" | "local"; okx?: string; onSave: (targets: ExitTargets) => Promise<string | null>; onClose: () => void }
 setup
   const position = row?.position;
+  const paperPosition = okx ? undefined : position;
   const saved = position?.exitTargets ?? total?.targets;
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
@@ -21,11 +22,11 @@ setup
   const [takeProfit, setTakeProfit] = useState(saved?.takeProfit ?? 0);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving, getSaving] = useState(false);
-  const minLoss = position ? Math.min(0, (Math.floor(netPnlAtExit(position, liquidationPrice(position)) * 100) + 1) / 100)
+  const minLoss = paperPosition ? Math.min(0, (Math.floor(netPnlAtExit(paperPosition, liquidationPrice(paperPosition)) * 100) + 1) / 100)
     : Math.min(-MAX_EXIT_TARGET, saved?.stopLoss ?? 0);
-  const maxProfit = !position || position.side === "up" ? MAX_EXIT_TARGET :
-    Math.max(0, (Math.ceil(netPnlAtExit(position, 0) * 100) - 1) / 100);
-  const profitLimit = position ? maxProfit / 8 : Math.max(MAX_EXIT_TARGET, saved?.takeProfit ?? 0);
+  const maxProfit = !paperPosition || paperPosition.side === "up" ? MAX_EXIT_TARGET :
+    Math.max(0, (Math.ceil(netPnlAtExit(paperPosition, 0) * 100) - 1) / 100);
+  const profitLimit = paperPosition ? maxProfit / 8 : Math.max(MAX_EXIT_TARGET, saved?.takeProfit ?? 0);
   const dragStep = Math.max(0.01, Math.round(position?.margin ?? total?.margin ?? 0) / 100);
 
   useLayoutEffect(() => {
@@ -38,7 +39,7 @@ setup
     event.preventDefault();
     if (getSaving()) return;
     const targets = { stopLoss: stopEnabled ? stopLoss : null, takeProfit: profitEnabled ? takeProfit : null };
-    const invalid = position ? validateExitTargets(position, targets) : validateTotalExitTargets(targets);
+    const invalid = paperPosition ? validateExitTargets(paperPosition, targets) : validateTotalExitTargets(targets);
     if (invalid) {
       setError(invalid);
       return;
@@ -76,16 +77,18 @@ dialog.pos-exit-dialog(
           | Total TP/SL
       if total
         p Close all open paper positions when combined P&L after fees reaches either target.
+      if okx
+        p CFX checks estimated net P&L for #{okx} every 30 seconds and sends a market close when a target is reached.
     ExitTargetField(
       ~ kind="stop-loss" value={stopLoss} enabled={stopEnabled} disabled={saving} min={minLoss} max={0} dragStep={dragStep}
-      ~ label={position ? fmtExitPrice(position, stopLoss) : "Net P&L"}
+      ~ label={paperPosition ? fmtExitPrice(paperPosition, stopLoss) : "Net P&L"}
       ~ ariaLabel={total ? "Total stop loss PnL" : "Stop loss PnL"}
       ~ onToggle={(checked) => { setStopEnabled(checked); setError(null); }}
       ~ onChange={(value) => { setStopLoss(value); setError(null); }}
       ~ )
     ExitTargetField(
       ~ kind="take-profit" value={takeProfit} enabled={profitEnabled} disabled={saving} min={0} max={profitLimit} dragStep={dragStep}
-      ~ label={position ? fmtExitPrice(position, takeProfit) : "Net P&L"}
+      ~ label={paperPosition ? fmtExitPrice(paperPosition, takeProfit) : "Net P&L"}
       ~ ariaLabel={total ? "Total take profit PnL" : "Take profit PnL"}
       ~ onToggle={(checked) => { setProfitEnabled(checked); setError(null); }}
       ~ onChange={(value) => { setTakeProfit(value); setError(null); }}

@@ -160,7 +160,7 @@ export function validateFollowUpOrder(order: FollowUpOrder, maxLeverage?: number
   return validateExitTargets(position, order.exitTargets)
 }
 
-function targetReached({ stopLoss, takeProfit }: ExitTargets, pnl: number) {
+export function targetReached({ stopLoss, takeProfit }: ExitTargets, pnl: number) {
   if (stopLoss !== null && pnl <= stopLoss) return 'stop_loss'
   if (takeProfit !== null && pnl >= takeProfit) return 'take_profit'
   return null

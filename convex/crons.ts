@@ -13,6 +13,7 @@ crons.interval("paper total exit targets", { seconds: totalExitPollSeconds(env.P
 // Real orders (no-ops unless OKX trading is configured):
 // resolve any order left pending by a crash/timeout, then the ledger liquidation sweep.
 crons.interval("live order reconcile", { seconds: 30 }, internal.liveTrading.reconcilePending, {});
+crons.interval("OKX exit targets", { seconds: 30 }, internal.liveTrading.sweepExitTargets, {});
 crons.interval("live liquidation sweep", { seconds: 30 }, internal.liveTrading.sweepLiquidations, {});
 
 export default crons;

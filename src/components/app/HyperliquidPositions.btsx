@@ -1,0 +1,182 @@
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "octane";
+import { useForm, useStore } from "@octanejs/tanstack-form";
+import { isAddressEqual, type Address, type WalletClient } from "viem";
+import { useWallet } from "@/wallet/context.btsx";
+import { usePositionCloses } from "@/hooks/usePositionCloses";
+import type { useHlOpenPositions } from "@/hooks/useHlOpenPositions";
+import { splitHlCoin, type HlOpenPosition } from "@/lib/hyperliquid";
+import { authorizeHlTrading, checkHlOrder, fetchHlExitTargets, hasHlTradingSession, hasPendingHlOrder, reviewHlOrder, saveHlExitTargets, submitHlOrder } from "@/lib/hyperliquid/trading";
+import type { ExitTargets } from "@/lib/paper/math";
+import { Icon } from "@/lib/icons";
+import { AssetGlyph } from "./AssetIndex.btsx";
+import { fmtPrice } from "./assetFormat";
+import ExitTargetField, { MAX_EXIT_TARGET } from "./ExitTargetField.btsx";
+import PositionRow from "./PositionRow.btsx";
+import { PositionCloseAllButton, PositionCloseButton, PositionCloseDialog, PositionCloseResults, PositionExitButton } from "./PositionRowActions.btsx";
+
+module
+  type Positions = ReturnType<typeof useHlOpenPositions>;
+  const emptyTargets: ExitTargets = { stopLoss: null, takeProfit: null };
+  const label = (row: HlOpenPosition) => `${splitHlCoin(row.coin).base} ${row.side === "up" ? "long" : "short"}`;
+  const errorMessage = (issue: unknown) => (issue instanceof Error ? issue.message : String(issue)).split("\n")[0];
+
+component ExitDialog
+  props { position, saved, onSave, onClose }: { position: HlOpenPosition; saved: ExitTargets; onSave: (targets: ExitTargets) => Promise<void>; onClose: () => void }
+  setup
+    const { base } = splitHlCoin(position.coin);
+    const dialog = useRef<HTMLDialogElement | null>(null);
+    const title = useId();
+    const [error, setError] = useState<string | null>(null);
+    const mark = position.mark ?? position.entry;
+    const step = 10 ** -Math.min(6, Math.max(2, 4 - Math.floor(Math.log10(mark || 1))));
+    const dragStep = Math.max(step, Math.round(mark / step / 100) * step);
+    const form = useForm({
+      defaultValues: { stop: saved.stopLoss !== null, take: saved.takeProfit !== null, stopPrice: saved.stopLoss ?? 0, takePrice: saved.takeProfit ?? 0 },
+      onSubmit: async ({ value }) => {
+        setError(null);
+        try {
+          await onSave({ stopLoss: value.stop ? value.stopPrice : null, takeProfit: value.take ? value.takePrice : null });
+          onClose();
+        } catch (issue) {
+          setError(errorMessage(issue));
+        }
+      },
+    });
+    const values = useStore(form.store, (state) => state.values);
+    const saving = useStore(form.store, (state) => state.isSubmitting);
+    useLayoutEffect(() => {
+      const element = dialog.current;
+      element?.showModal();
+      return () => element?.close();
+    }, []);
+  dialog.pos-exit-dialog(ref={dialog} aria-labelledby={title} onCancel={(event) => { event.preventDefault(); if (!form.state.isSubmitting) onClose(); }})
+    form.pos-exit-form(onSubmit={(event) => { event.preventDefault(); if (!form.state.isSubmitting) void form.handleSubmit(); }})
+      header
+        h2(id={title} className="flex items-center gap-2.5")
+          AssetGlyph(base={base} coin={position.coin} venue="hyperliquid" size={24})
+          span #{base} Exit Strategy
+        p Hyperliquid monitors these trigger prices for a market close.
+      ExitTargetField(
+        ~ kind="stop-loss" value={values.stopPrice} enabled={values.stop} disabled={saving} min={0} max={MAX_EXIT_TARGET}
+        ~ label="Trigger price" ariaLabel="Stop loss trigger price" step={step} dragStep={dragStep}
+        ~ onToggle={(value) => form.setFieldValue("stop", value)} onChange={(value) => form.setFieldValue("stopPrice", value)}
+        ~ )
+      ExitTargetField(
+        ~ kind="take-profit" value={values.takePrice} enabled={values.take} disabled={saving} min={0} max={MAX_EXIT_TARGET}
+        ~ label="Trigger price" ariaLabel="Take profit trigger price" step={step} dragStep={dragStep}
+        ~ onToggle={(value) => form.setFieldValue("take", value)} onChange={(value) => form.setFieldValue("takePrice", value)}
+        ~ )
+      if error
+        p.sim-error(role="alert") #{error}
+      footer
+        button.pos-close(className="rounded-lg! bg-(--border)!" type="button" disabled={saving} onClick={onClose}) Cancel
+        button.lp-btn.lp-btn-primary(className="justify-center rounded-lg!" type="submit" disabled={saving}) #{saving ? "Saving…" : "Save Targets"}
+
+component WalletPositions
+  props { positions, user, wallet }: { positions: Positions; user: Address; wallet: WalletClient }
+  setup
+    const { rows, loading, reconnecting } = positions;
+    const [authorized, setAuthorized] = useState(hasHlTradingSession(user));
+    const [busy, setBusy, getBusy] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
+    const [edit, setEdit] = useState<{ position: HlOpenPosition; targets: ExitTargets } | null>(null);
+    const [targets, setTargets] = useState<Record<string, ExitTargets>>({});
+    const mounted = useRef(false);
+    const marketKey = JSON.stringify(rows.map(({ coin, side }) => ({ coin, side })));
+    const walletIsCurrent = async () => {
+      if (!mounted.current) return false;
+      const [active] = await wallet.getAddresses();
+      return Boolean(mounted.current && active && isAddressEqual(active, user));
+    };
+    const closes = usePositionCloses(async (row: HlOpenPosition) => {
+      if (!(await walletIsCurrent())) return "Your Hyperliquid wallet changed.";
+      const preview = await reviewHlOrder(user, row.coin, { close: true, expected: row });
+      const fill = await submitHlOrder(preview, walletIsCurrent);
+      return Number(fill.totalSz) < Number(preview.size) ? "Partially filled. The remaining size is still open." : null;
+    }, label);
+    const locked = busy || Boolean(closes.busy) || loading || reconnecting;
+    const run = async (task: () => Promise<void>) => {
+      if (getBusy()) return;
+      setBusy(true);
+      setError(null);
+      setNotice(null);
+      try { await task(); }
+      catch (issue) { if (mounted.current) setError(errorMessage(issue)); }
+      finally { if (mounted.current) setBusy(false); }
+    };
+    const authorize = () => run(async () => {
+      await authorizeHlTrading(user, wallet);
+      if (mounted.current) setAuthorized(true);
+    });
+    const reviewTargets = (row: HlOpenPosition) => run(async () => {
+      const fresh = await fetchHlExitTargets(user, [row]);
+      if (mounted.current) setEdit({ position: row, targets: fresh[row.coin] ?? emptyTargets });
+    });
+    const saveTargets = async (row: HlOpenPosition, values: ExitTargets) => {
+      try {
+        await saveHlExitTargets(user, row, values, walletIsCurrent);
+      } finally {
+        const fresh = await fetchHlExitTargets(user, [row]).catch(() => null);
+        if (mounted.current && fresh) setTargets((current) => ({ ...current, ...fresh }));
+      }
+    };
+    const check = (row: HlOpenPosition) => run(async () => {
+      const result = await checkHlOrder(user, row.coin);
+      if (mounted.current) setNotice(result);
+    });
+    useEffect(() => {
+      mounted.current = true;
+      return () => { mounted.current = false; };
+    }, []);
+    useEffect(() => {
+      let active = true;
+      const markets: Pick<HlOpenPosition, "coin" | "side">[] = JSON.parse(marketKey);
+      void fetchHlExitTargets(user, markets).then((data) => { if (active) setTargets(data); }, () => {});
+      return () => { active = false; };
+    }, [user, marketKey]);
+  if loading || reconnecting || rows.length || closes.busy || closes.result
+    section.pos-list(className="mt-6!" aria-label="Open Hyperliquid positions")
+      header.ap-panel-head
+        h2(className="flex items-center gap-2")
+          Icon(name="hyperliquid" className="text-[#98fce3] size-7")
+          strong Hyperliquid Live
+      if loading || reconnecting
+        p.sim-mode(role="status") #{loading ? "Loading Hyperliquid positions…" : "Reconnecting to Hyperliquid…"}
+      if rows.length && !authorized
+        button.sim-chip(type="button" disabled={locked} onClick={authorize}) #{busy ? "Authorizing…" : "Authorize live trading"}
+      if rows.length || closes.busy
+        PositionCloseAllButton(venue="Hyperliquid" disabled={locked || !authorized || !rows.length} busy={Boolean(closes.busy)} onClick={() => closes.review(rows)})
+      if error
+        p.sim-error(role="alert") #{error}
+      if notice
+        p.sim-result(role="status") #{notice}
+      if closes.result
+        PositionCloseResults(result={closes.result})
+      each position in rows key position.coin
+        scope
+          setup
+            const { base } = splitHlCoin(position.coin);
+            const search = { venue: "hyperliquid", trade: "live" } as const;
+            const pending = hasPendingHlOrder(user, position.coin);
+          PositionRow(
+            ~ asset={{ assetId: position.coin, base, venue: "hyperliquid", search }}
+            ~ position={position} mark={position.mark} liquidation={position.liquidation}
+            ~ pnl={position.pnl} pnlLabel="Unrealized PnL" pnlTitle="Unrealized PnL reported by Hyperliquid" roe={position.roe} detail={null}
+            ~ )
+            if pending
+              button.sim-chip(type="button" disabled={locked} onClick={() => check(position)}) Check order status
+            else
+              fragment
+                PositionExitButton(base={base} targets={targets[position.coin]} format={fmtPrice} disabled={locked || !authorized} onEdit={() => reviewTargets(position)})
+                PositionCloseButton(base={base} busy={closes.busy?.some((row) => row.coin === position.coin)} disabled={locked || !authorized} onClose={() => closes.review([position])})
+      if edit
+        ExitDialog(position={edit.position} saved={edit.targets} onSave={(values) => saveTargets(edit.position, values)} onClose={() => setEdit(null)})
+      if closes.selection
+        PositionCloseDialog(venue="Hyperliquid" labels={closes.selection.map(label)} onConfirm={closes.confirm} onCancel={closes.cancel})
+
+props { positions }: { positions: Positions }
+setup const wallet = useWallet();
+
+if wallet.isConnected && wallet.accountType === "json-rpc" && wallet.address
+  WalletPositions(key={`${wallet.address}:${wallet.wallet?.id ?? ""}`} positions={positions} user={wallet.address} wallet={wallet.walletClient})

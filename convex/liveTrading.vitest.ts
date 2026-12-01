@@ -60,6 +60,7 @@ function fakeOkx() {
       return ok([{ instId, state: "live", settleCcy: "USDT", ctValCcy: instId.split("-")[0], instCategory: instId === AAPL ? "3" : "1", lever: "20", ctVal: "1", lotSz: "0.01", minSz: "0.01", ruleType: "normal" }]);
     }
     if (url.pathname === "/api/v5/market/ticker") return ok([{ bidPx: String(state.bid), askPx: String(state.ask) }]);
+    if (url.pathname === "/api/v5/market/tickers") return ok([{ instId: AAPL, bidPx: String(state.bid), askPx: String(state.ask) }]);
     if (url.pathname === "/api/v5/public/mark-price") return ok([{ instId: AAPL, markPx: String(state.mark) }]);
     if (url.pathname === "/api/v5/account/config") return ok([{ posMode: state.posMode, perm: state.permissions, uid: state.accountUid, acctLv: state.accountLevel }]);
     if (url.pathname === "/api/v5/account/adjust-leverage-info") {
@@ -288,6 +289,45 @@ describe("My OKX", () => {
     expect(okx.sent).toHaveLength(count);
     okx.state.personalFunding = "";
     await expect(user.action(api.okxConnections.positionFunding, args)).resolves.toEqual([]);
+  });
+
+  it("checks OKX net-PnL targets with funding and places only one closing order", async () => {
+    const { t, user, admin } = await setup(0);
+    await user.action(api.okxConnections.connect, demo);
+    const { connection } = await user.query(api.okxConnections.status, {});
+    const { positionId } = await user.action(api.liveTrading.open, { ...order, connectionRevision: connection!.revision });
+    const targets = { positionId, stopLoss: -10, takeProfit: 5 };
+    await expect(admin.mutation(api.liveTrading.setExitTargets, targets)).rejects.toThrow(/position not found/i);
+    await expect(user.mutation(api.liveTrading.setExitTargets, { ...targets, stopLoss: 10 })).rejects.toThrow(/negative stop loss/i);
+    await user.mutation(api.liveTrading.setExitTargets, targets);
+    const [p] = await user.query(api.liveTrading.openPositions, {});
+    expect(p.exitTargets).toMatchObject({ stopLoss: -10, takeProfit: 5 });
+
+    okx.state.personalSize = p.contractsSz;
+    okx.state.bid = 390;
+    okx.state.ask = 391;
+    okx.state.personalFunding = "-7";
+    await t.action(internal.liveTrading.sweepExitTargets, {});
+    expect(okx.placed()).toHaveLength(1);
+
+    await user.mutation(api.liveTrading.setExitTargets, { ...targets, takeProfit: null });
+    expect(await t.mutation(internal.liveTrading.reserveClose, {
+      positionId, asOwner: false, kind: "close", expectedTargets: { ...p.exitTargets!, contractsSz: p.contractsSz },
+    })).toBeNull();
+    okx.state.personalFunding = "0";
+    await t.action(internal.liveTrading.sweepExitTargets, {});
+    expect(okx.placed()).toHaveLength(1);
+
+    await user.mutation(api.liveTrading.setExitTargets, targets);
+    okx.state.fill.avgPx = "390";
+    await t.action(internal.liveTrading.sweepExitTargets, {});
+    await t.action(internal.liveTrading.sweepExitTargets, {});
+    expect(okx.placed()).toHaveLength(2);
+    expect(okx.placed()[1]).toMatchObject({
+      body: { side: "sell", posSide: "long", tdMode: "isolated", sz: p.contractsSz },
+      headers: { "OK-ACCESS-KEY": demo.key, "x-simulated-trading": "1" },
+    });
+    expect(await user.query(api.liveTrading.openPositions, {})).toEqual([]);
   });
 
   it("keeps the current key when its replacement has an unsupported account or position mode", async () => {

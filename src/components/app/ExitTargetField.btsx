@@ -15,11 +15,12 @@ module
     ariaLabel: string;
     suffix?: string;
     dragStep: number;
+    step?: number;
     onToggle: (enabled: boolean) => void;
     onChange: (value: number) => void;
   }
 
-props { kind, value, enabled, disabled, min, max, label, ariaLabel, suffix = "USD", dragStep, onToggle, onChange }: Props
+props { kind, value, enabled, disabled, min, max, label, ariaLabel, suffix = "USD", dragStep, step = 0.01, onToggle, onChange }: Props
 setup const stop = kind === "stop-loss";
 
 .pos-exit-target
@@ -43,7 +44,7 @@ setup const stop = kind === "stop-loss";
     ~ value={value}
     ~ min={min}
     ~ max={max}
-    ~ step={0.01}
+    ~ step={step}
     ~ dragStep={dragStep}
     ~ size="lg"
     ~ rubberReach={0}

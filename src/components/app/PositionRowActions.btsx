@@ -1,0 +1,72 @@
+import { Icon } from "@/lib/icons";
+import { useId, useLayoutEffect, useRef } from "octane";
+import type { ExitTargets } from "@/lib/paper/math";
+
+module
+  export { PositionExitButton, PositionCloseButton, PositionCloseAllButton, PositionCloseDialog, PositionCloseResults };
+
+component PositionExitButton
+  props { base, targets, disabled, onEdit, format = String }: { base: string; targets?: ExitTargets | null; disabled?: boolean; onEdit: () => void; format?: (value: number) => string }
+  if targets && (targets.stopLoss !== null || targets.takeProfit !== null)
+    .pos-exit-chips
+      if targets.stopLoss !== null
+        button.pos-exit-chip(className="portrait:h-[50px] portrait:rounded-[1px] portrait:border-transparent! portrait:hover:brightness-150 portrait:pl-5!" type="button" data-kind="stop-loss" aria-label={`Edit ${base} stop loss, ${format(targets.stopLoss)}`} aria-haspopup="dialog" disabled={disabled} onClick={onEdit})
+          span.pos-exit-chip-amount SL #{format(targets.stopLoss)}
+      if targets.takeProfit !== null
+        button.pos-exit-chip(className="portrait:h-[50px] portrait:rounded-[1px] portrait:border-transparent! portrait:hover:brightness-150 portrait:pl-5!" type="button" data-kind="take-profit" aria-label={`Edit ${base} take profit, ${format(targets.takeProfit)}`} aria-haspopup="dialog" disabled={disabled} onClick={onEdit})
+          span.pos-exit-chip-amount TP #{format(targets.takeProfit)}
+  else
+    button(
+      ~ type="button"
+      ~ className="flex items-center justify-center portrait:bg-(--border)/40 hover:bg-(--border) hover:brightness-135 transition-all duration-200 ease-out active:scale-97 md:w-74! w-full h-[50px] border border-transparent md:hover:border-(--text-muted)/50 rounded-[1px]"
+      ~ aria-label={`Set ${base} stop loss and take profit`}
+      ~ aria-haspopup="dialog" disabled={disabled} onClick={onEdit}
+      ~ )
+      img(src="/tpsl.svg" className="h-12 w-18" alt="")
+
+component PositionCloseButton
+  props { base, busy, disabled, onClose, title = "Close at market", confirm = true }: { base?: string; busy?: boolean; disabled?: boolean; onClose: () => void; title?: string; confirm?: boolean }
+  button.pos-close(
+    ~ className="portrait:bg-(--bg-hover)! portrait:w-fit portrait:h-[50px]! sm:size-[50px]! lg:w-[50px]! portrait:rounded-none! portrait:hover:brightness-145! lg:ml-3! md:mr-0! lg:mr-4! lg:rounded-[4px]! md:size-14! sm:px-0! flex! flex-row! justify-center! items-center! border-none! portrait:transition-colors! duration-280! ease-out! sm:mr-4!"
+    ~ type="button" aria-label={busy ? "Closing" : base ? `Close ${base}` : "Close"} aria-haspopup={confirm ? "dialog" : undefined}
+    ~ disabled={disabled} onClick={onClose} title={title}
+    ~ )
+    Icon(name={busy ? "circle" : "close"} className="size-6")
+
+component PositionCloseAllButton
+  props { venue, disabled, busy, onClick }: { venue: string; disabled: boolean; busy: boolean; onClick: () => void }
+  button.pos-close.pos-close-all(className="portrait:h-14! portrait:w-full h-16! w-54 rounded-[1px]!" type="button" aria-label={`Close all ${venue} positions`} aria-haspopup="dialog" disabled={disabled} onClick={onClick})
+    | #{busy ? "Closing positions…" : "Close all Positions"}
+
+component PositionCloseDialog
+  props { venue, labels, onConfirm, onCancel }: { venue: string; labels: readonly string[]; onConfirm: () => void; onCancel: () => void }
+  setup
+    const title = useId();
+    const dialog = useRef<HTMLDialogElement | null>(null);
+    useLayoutEffect(() => {
+      const element = dialog.current;
+      element?.showModal();
+      return () => element?.close();
+    }, []);
+  dialog.pos-exit-dialog(ref={dialog} aria-labelledby={title} onCancel={(event) => { event.preventDefault(); onCancel(); }})
+    .pos-exit-form
+      header
+        h2(id={title}) #{labels.length === 1 ? `Close ${labels[0]}?` : `Close ${labels.length} positions?`}
+        p #{venue} will close #{labels.length === 1 ? "this position" : "these positions"} at market.
+      if labels.length > 1
+        p.sim-note #{labels.join(", ")}
+      footer
+        button.pos-close(className="rounded-lg! bg-(--border)!" type="button" autoFocus onClick={onCancel}) Cancel
+        button.lp-btn.lp-btn-primary(className="justify-center rounded-lg!" type="button" onClick={onConfirm}) #{labels.length === 1 ? "Confirm close" : "Confirm close all"}
+
+component PositionCloseResults
+  props { result }: { result: { closed: number; issues: { label: string; message: string }[] } }
+  .pos-bulk-result(role="status")
+    if result.closed > 0
+      p.sim-result Closed #{result.closed} #{result.closed === 1 ? "position" : "positions"}.
+    if result.issues.length > 0
+      .pos-bulk-errors
+        strong Some positions did not fully close.
+        ul
+          each issue, index in result.issues key index
+            li #{issue.label} · #{issue.message}

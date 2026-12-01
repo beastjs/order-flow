@@ -1,9 +1,11 @@
 import { ApiRequestError, ExchangeClient, HttpTransport, InfoClient, TransportError } from '@nktkas/hyperliquid'
 import { formatPrice, formatSize } from '@nktkas/hyperliquid/utils'
 import type { AbstractViemJsonRpcAccount } from '@nktkas/hyperliquid/signing'
-import { isAddressEqual, type Address, type WalletClient } from 'viem'
+import { isAddressEqual, keccak256, stringToHex, type Address, type WalletClient } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { hlTickSz, splitHlCoin } from './rest'
+import type { HlOpenPosition } from './types'
+import type { ExitTargets } from '../paper/math'
 
 const transport = new HttpTransport()
 const info = new InfoClient({ transport })
@@ -93,7 +95,7 @@ export async function fetchHlTradingAccount(user: Address, coin: string) {
     info.clearinghouseState({ user, dex }),
     info.activeAssetData({ user, coin })
   ])
-  const position = state.assetPositions.find(({ position }) => position.coin === coin)?.position
+  const position = state.assetPositions.find(({ position }) => builderCoin(position.coin, dex) === coin)?.position
   return { position: position && Number(position.szi) !== 0 ? position : null, asset }
 }
 
@@ -106,13 +108,14 @@ export interface HlOrderPreview {
   limit: string
   reduceOnly: boolean
   positionSize: string | null
+  positionEntry: string | null
   leverage: { value: number; type: 'cross' | 'isolated' }
   expiresAfter: number
 }
 
-export function hlIocLimit(touch: number, buy: boolean, szDecimals: number): string {
+export function hlIocLimit(touch: number, buy: boolean, szDecimals: number, slippage = SLIPPAGE): string {
   if (!Number.isFinite(touch) || touch <= 0) throw new Error('Hyperliquid has no executable quote.')
-  const boundary = touch * (buy ? 1 + SLIPPAGE : 1 - SLIPPAGE)
+  const boundary = touch * (buy ? 1 + slippage : 1 - slippage)
   const tick = hlTickSz(szDecimals, boundary)
   const ticks = buy ? Math.floor(boundary / tick) : Math.ceil(boundary / tick)
   const price = formatPrice((ticks * tick).toFixed(6 - szDecimals), szDecimals)
@@ -120,22 +123,36 @@ export function hlIocLimit(touch: number, buy: boolean, szDecimals: number): str
   return price
 }
 
-export async function reviewHlOrder(user: Address, coin: string, request: { buy: boolean; notional: number } | { close: true }): Promise<HlOrderPreview> {
+function builderCoin(coin: string, dex: string): string {
+  return dex && !coin.includes(':') ? `${dex}:${coin}` : coin
+}
+
+async function hlOrderMarket(coin: string) {
   const { dex } = splitHlCoin(coin)
-  const [meta, dexes, account, book] = await Promise.all([
+  const [meta, dexes] = await Promise.all([
     info.meta({ dex }),
-    dex ? info.perpDexs() : [],
-    fetchHlTradingAccount(user, coin),
-    info.l2Book({ coin })
+    dex ? info.perpDexs() : []
   ])
-  const index = meta.universe.findIndex(({ name }) => name === coin)
+  const index = meta.universe.findIndex(({ name }) => builderCoin(name, dex) === coin)
   const market = meta.universe[index]
   const dexIndex = dex ? dexes.findIndex((item) => item?.name === dex) : 0
   if (!market || market.isDelisted || (dex && dexIndex < 1)) throw new Error('This Hyperliquid perpetual is unavailable.')
-  const asset = dex ? 100_000 + dexIndex * 10_000 + index : index
+  return { asset: dex ? 100_000 + dexIndex * 10_000 + index : index, szDecimals: market.szDecimals }
+}
+
+export async function reviewHlOrder(user: Address, coin: string, request: { buy: boolean; notional: number } | { close: true; expected?: ExitPosition }): Promise<HlOrderPreview> {
+  const [market, account, book] = await Promise.all([
+    hlOrderMarket(coin), fetchHlTradingAccount(user, coin), info.l2Book({ coin })
+  ])
   const reduceOnly = 'close' in request
   const positionSize = account.position?.szi ?? null
   if (reduceOnly && !positionSize) throw new Error('Your Hyperliquid position is already closed.')
+  if (reduceOnly && request.expected) {
+    const { side, size, entry } = request.expected
+    if (Number(positionSize) !== (side === 'up' ? size : -size) || Number(account.position?.entryPx) !== entry) {
+      throw new Error('Your Hyperliquid position changed. Review the close again.')
+    }
+  }
   if (!reduceOnly && positionSize) throw new Error('Close your existing position before opening another.')
   if (!book || book.coin !== coin || Date.now() - book.time > 15_000) throw new Error('Waiting for a current Hyperliquid order book.')
 
@@ -149,7 +166,96 @@ export async function reviewHlOrder(user: Address, coin: string, request: { buy:
     throw new Error('This order exceeds your available trading size on Hyperliquid.')
   }
   const { value, type } = account.asset.leverage
-  return { user, coin, asset, buy, size, limit, reduceOnly, positionSize, leverage: { value, type }, expiresAfter: Date.now() + LIVE_REVIEW_MS }
+  return { user, coin, asset: market.asset, buy, size, limit, reduceOnly, positionSize, positionEntry: account.position?.entryPx ?? null, leverage: { value, type }, expiresAfter: Date.now() + LIVE_REVIEW_MS }
+}
+
+const triggerKinds = ['stopLoss', 'takeProfit'] as const
+type TriggerKind = (typeof triggerKinds)[number]
+type ExitPosition = Pick<HlOpenPosition, 'coin' | 'side' | 'size' | 'entry'>
+
+function triggerId(user: Address, coin: string, side: ExitPosition['side'], kind: TriggerKind): `0x${string}` {
+  const hash = keccak256(stringToHex(JSON.stringify(['CFX position TP/SL', user.toLowerCase(), coin, side, kind])))
+  return `0x${hash.slice(2, 34)}`
+}
+
+function myTrigger(orders: Awaited<ReturnType<typeof info.frontendOpenOrders>>, user: Address, coin: string, side: ExitPosition['side'], kind: TriggerKind) {
+  const id = triggerId(user, coin, side, kind)
+  const { dex } = splitHlCoin(coin)
+  const type = kind === 'stopLoss' ? 'Stop Market' : 'Take Profit Market'
+  return orders.find((order) => order.cloid?.toLowerCase() === id && builderCoin(order.coin, dex) === coin &&
+    order.isTrigger && order.isPositionTpsl && order.reduceOnly && order.side === (side === 'up' ? 'A' : 'B') && order.orderType === type)
+}
+
+export async function fetchHlExitTargets(user: Address, positions: readonly Pick<ExitPosition, 'coin' | 'side'>[]): Promise<Record<string, ExitTargets>> {
+  const byDex = Map.groupBy(positions, ({ coin }) => splitHlCoin(coin).dex)
+  const entries = await Promise.all(Array.from(byDex, async ([dex, rows]) => {
+    const orders = await info.frontendOpenOrders({ user, dex })
+    return rows.map(({ coin, side }) => [coin, {
+      stopLoss: Number(myTrigger(orders, user, coin, side, 'stopLoss')?.triggerPx) || null,
+      takeProfit: Number(myTrigger(orders, user, coin, side, 'takeProfit')?.triggerPx) || null,
+    }] as const)
+  }))
+  return Object.fromEntries(entries.flat())
+}
+
+export async function saveHlExitTargets(user: Address, position: ExitPosition, targets: ExitTargets, isCurrentWallet: () => Promise<boolean>) {
+  const { coin, side } = position
+  const key = accountKey(user, coin)
+  const exchange = agents.get(user.toLowerCase() as Address)
+  if (!exchange) throw new Error('Authorize live trading for this wallet first.')
+  if (submissions.has(key) || readPending(key)) throw new Error('Check the previous order before changing exits.')
+  submissions.add(key)
+  try {
+    const { dex } = splitHlCoin(coin)
+    const [{ asset, szDecimals }, account, orders] = await Promise.all([
+      hlOrderMarket(coin), fetchHlTradingAccount(user, coin), info.frontendOpenOrders({ user, dex }),
+    ])
+    const signedSize = side === 'up' ? position.size : -position.size
+    if (!account.position || Number(account.position.szi) !== signedSize || Number(account.position.entryPx) !== position.entry) {
+      throw new Error('Your Hyperliquid position changed. Review its exit targets again.')
+    }
+    const mark = Number(account.position.positionValue) / position.size
+    const buy = side === 'down'
+    const changes = triggerKinds.map((kind) => {
+      const existing = myTrigger(orders, user, coin, side, kind)
+      const value = targets[kind]
+      if (value === null) return { existing, order: null }
+      if (!(Number.isFinite(value) && value > 0 && Number.isFinite(mark) && mark > 0)) throw new Error('Enter a valid trigger price.')
+      const triggerPx = formatPrice(value, szDecimals)
+      const stop = kind === 'stopLoss'
+      const above = stop ? buy : !buy
+      if (above ? Number(triggerPx) <= mark : Number(triggerPx) >= mark) {
+        throw new Error(`${stop ? 'Stop loss' : 'Take profit'} must be ${above ? 'above' : 'below'} the current mark price.`)
+      }
+      return { existing, order: {
+        a: asset, b: buy, p: hlIocLimit(Number(triggerPx), buy, szDecimals, 0.1), s: '0', r: true,
+        t: { trigger: { isMarket: true, triggerPx, tpsl: stop ? 'sl' as const : 'tp' as const } },
+        c: triggerId(user, coin, side, kind),
+      } }
+    })
+    const added = changes.flatMap(({ existing, order }) => !existing && order ? [order] : [])
+    const expiresAfter = Date.now() + LIVE_REVIEW_MS
+    const checkWallet = async () => {
+      if (!(await isCurrentWallet())) throw new Error('Your wallet changed. Review the exit targets again.')
+    }
+    if (added.length) {
+      await checkWallet()
+      const response = await exchange.order({ orders: added, grouping: 'positionTpsl' }, { expiresAfter })
+      const statuses = response.response.data.statuses
+      if (statuses.length !== added.length || statuses.some((status) => status !== 'waitingForTrigger' && !(typeof status === 'object' && 'resting' in status))) {
+        throw new Error('Hyperliquid did not confirm all exit targets. Reopen the exit strategy to check which were saved.')
+      }
+    }
+    for (const { existing, order } of changes) {
+      if (!existing) continue
+      if (order && Number(existing.triggerPx) === Number(order.t.trigger.triggerPx)) continue
+      await checkWallet()
+      if (order) await exchange.modify({ oid: existing.oid, order }, { expiresAfter })
+      else await exchange.cancel({ cancels: [{ a: asset, o: existing.oid }] }, { expiresAfter })
+    }
+  } finally {
+    submissions.delete(key)
+  }
 }
 
 export async function checkHlOrder(user: Address, coin: string): Promise<string | null> {
@@ -174,7 +280,7 @@ export function hasPendingHlOrder(user: Address, coin: string) {
 }
 
 export async function submitHlOrder(preview: HlOrderPreview, isCurrentWallet: () => Promise<boolean>) {
-  const { user, coin, asset, buy, size, limit, reduceOnly, positionSize, leverage, expiresAfter } = preview
+  const { user, coin, asset, buy, size, limit, reduceOnly, positionSize, positionEntry, leverage, expiresAfter } = preview
   const exchange = agents.get(user.toLowerCase() as Address)
   if (!exchange) throw new Error('Authorize live trading for this wallet first.')
   const key = accountKey(user, coin)
@@ -182,7 +288,7 @@ export async function submitHlOrder(preview: HlOrderPreview, isCurrentWallet: ()
   submissions.add(key)
   try {
     const { position, asset: current } = await fetchHlTradingAccount(user, coin)
-    if ((position?.szi ?? null) !== positionSize) throw new Error('Your position changed. Review a new order.')
+    if ((position?.szi ?? null) !== positionSize || (position?.entryPx ?? null) !== positionEntry) throw new Error('Your position changed. Review a new order.')
     if (!reduceOnly && (current.leverage.value !== leverage.value || current.leverage.type !== leverage.type)) {
       throw new Error('Your leverage or margin mode changed. Review a new order.')
     }

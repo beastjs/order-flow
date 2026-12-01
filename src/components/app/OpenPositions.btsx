@@ -3,9 +3,7 @@ import { Link } from "@octanejs/tanstack-router";
 import PositionRow from "./PositionRow.btsx";
 import PositionExitModal from "./PositionExitModal.btsx";
 import FollowUpOrderModal from "./FollowUpOrderModal.btsx";
-import type { useHlOpenPositions } from "@/hooks/useHlOpenPositions";
 import { usePaperQuotes } from "@/hooks/usePaperQuotes";
-import { splitHlCoin } from "@/lib/hyperliquid";
 import { paperAsset } from "@/lib/paper/instruments";
 import { useOpenPositions, type OpenPositionRow, type SimResult } from "@/hooks/usePaperAccount";
 import { convexErrorMessage } from "@/hooks/useConvex";
@@ -13,6 +11,7 @@ import { estimateNetClosePnl, liquidationPrice, priceTotalExit } from "@/lib/pap
 import { fmtExitPrice, fmtPct, fmtPrice, fmtUsd as usd } from "./assetFormat";
 import { cn } from "@/lib/utils";
 import { Icon } from "@/lib/icons";
+import { PositionCloseButton, PositionExitButton } from "./PositionRowActions.btsx";
 
 module
   const CLOSE_ALL_CONFIRM_MS = 5_000;
@@ -85,19 +84,9 @@ component PaperPositionRow
         if takeProfit !== null
           ExitTargetChip(row={row} kind="take-profit" value={takeProfit} disabled={disabled} onEdit={editExitTargets})
     else
-      button(
-        ~ type="button"
-        ~ className="flex items-center justify-center portrait:bg-(--border)/40 hover:bg-(--border) hover:brightness-135 transition-all duration-200 ease-out active:scale-97 md:w-74! w-full h-[50px] border border-transparent md:hover:border-(--text-muted)/50 rounded-[1px]"
-        ~ aria-label={`Set ${row.base} stop loss and take profit`}
-        ~ aria-haspopup="dialog"
-        ~ disabled={disabled}
-        ~ onClick={editExitTargets}
-        ~ )
-        img(src="/tpsl.svg" className="h-12 w-18" alt="")
-    button.pos-close(className='portrait:bg-(--bg-hover)! portrait:w-fit portrait:h-[50px]! sm:size-[50px]! lg:w-[50px]! portrait:rounded-none! portrait:hover:brightness-145! lg:ml-3! md:mr-0! lg:mr-4! lg:rounded-[4px]! md:size-14! sm:px-0! flex! flex-row! justify-center! items-center! border-none! portrait:transition-colors! duration-280! ease-out! sm:mr-4!' type="button" aria-label={busy ? "Closing" : "Close"} disabled={disabled || !canClose} onClick={() => onClose(row)} title={!canClose ? "Waiting for a price" : pnl === null ? "Close at market" : `Close at market · ${usd(pnl, true)} estimated net PnL`})
-      Icon(name={busy ? 'circle' : 'close'} className='size-6')
+      PositionExitButton(base={row.base} disabled={disabled} onEdit={editExitTargets})
+    PositionCloseButton(busy={busy} disabled={disabled || !canClose} onClose={() => onClose(row)} confirm={false} title={!canClose ? "Waiting for a price" : pnl === null ? "Close at market" : `Close at market · ${usd(pnl, true)} estimated net PnL`})
 
-props { hyperliquid }: { hyperliquid: ReturnType<typeof useHlOpenPositions> }
 setup
   const open = useOpenPositions();
   const instIds = open.rows.map((r) => r.instId);
@@ -173,32 +162,6 @@ setup
       setClosing(null);
     }
   };
-
-if hyperliquid.loading || hyperliquid.reconnecting || hyperliquid.rows.length
-  section.pos-list(className='mt-6!' aria-label="Open Hyperliquid positions")
-    header.ap-panel-head
-      h2(className='flex items-center gap-2')
-        Icon(name='hyperliquid' className='text-[#98fce3] size-7')
-        strong Hyperliquid Live
-    if hyperliquid.loading || hyperliquid.reconnecting
-      p.sim-mode(role="status") #{hyperliquid.loading ? "Loading Hyperliquid positions…" : "Reconnecting to Hyperliquid…"}
-    each position in hyperliquid.rows key position.coin
-      scope
-        setup
-          const { base } = splitHlCoin(position.coin);
-          const search = { venue: "hyperliquid", trade: "live" } as const;
-        PositionRow(
-          ~ asset={{ assetId: position.coin, base, venue: "hyperliquid", search }}
-          ~ position={position}
-          ~ mark={position.mark}
-          ~ liquidation={position.liquidation}
-          ~ pnl={position.pnl}
-          ~ pnlLabel="Unrealized PnL"
-          ~ pnlTitle="Unrealized PnL reported by Hyperliquid"
-          ~ roe={position.roe}
-          ~ detail={null}
-          ~ )
-          Link.pos-close(to="/perps/$assetId" params={{ assetId: position.coin }} search={search} aria-label={`Manage ${base} position on Hyperliquid`} className="m-3 inline-flex min-h-12 items-center no-underline portrait:ms-auto!") Manage
 
 if open.rows.length
   section.pos(aria-label="Paper positions")

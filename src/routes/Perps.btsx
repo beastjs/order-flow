@@ -6,6 +6,7 @@ import { perpsParams, type PerpsFilter, type PerpsSort } from "@/lib/url/perpsPa
 import SiteNav from "./SiteNav.btsx";
 import OpenPositions from "@/components/app/OpenPositions.btsx";
 import OkxPositions from "@/components/app/OkxPositions.btsx";
+import HyperliquidPositions from "@/components/app/HyperliquidPositions.btsx";
 import TradeHistory from "@/components/app/TradeHistory.btsx";
 import type { PerpsTab } from "@/router";
 import { useOpenPositions } from "@/hooks/usePaperAccount";
@@ -211,7 +212,8 @@ setup
   if tab === "positions"
     fragment
       OkxPositions({...okxPositions})
-      OpenPositions(hyperliquid={hlPositions})
+      HyperliquidPositions(positions={hlPositions})
+      OpenPositions
   elseif tab === "history"
     TradeHistory(initialVenue={isHl ? "hyperliquid" : "paper"})
       PerpsTabs(tab={tab} venue={venue} marketCount={counts.all} openCount={openCount})

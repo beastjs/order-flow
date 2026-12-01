@@ -1,11 +1,24 @@
-import { createElement } from "octane";
-import { Link } from "@octanejs/tanstack-router";
+import { createElement, useState } from "octane";
+import { api } from "@@/convex/_generated/api";
+import type { Doc, Id } from "@@/convex/_generated/dataModel";
+import { convex } from "@/lib/convex/client";
 import { useOkxConnection, type useOkxPositions } from "@/hooks/useLiveAccount";
 import { useOkxPositionFunding } from "@/hooks/useOkxPositionFunding";
 import { usePaperQuotes } from "@/hooks/usePaperQuotes";
+import { usePositionCloses } from "@/hooks/usePositionCloses";
 import { estimateNetClosePnl, liquidationPrice } from "@/lib/paper/math";
 import PositionRow from "./PositionRow.btsx";
+import PositionExitModal from "./PositionExitModal.btsx";
+import { PositionExitButton, PositionCloseButton, PositionCloseAllButton, PositionCloseDialog, PositionCloseResults } from "./PositionRowActions.btsx";
+import { fmtUsd } from "./assetFormat";
 import { Icon } from '@/lib/icons';
+
+module
+  function positionLabel(p: Doc<"livePositions">) {
+    const account = p.okxConnectionId ? "My OKX" : "CFX";
+    const mode = p.okxMode === "demo" ? " demo" : p.okxMode === "live" ? " live" : "";
+    return `${p.base} ${p.side === "up" ? "long" : "short"} (${account}${mode})`;
+  }
 
 props { rows, error, loading }: ReturnType<typeof useOkxPositions>
 setup
@@ -13,8 +26,17 @@ setup
   const { data: okxStatus } = useOkxConnection();
   const fundingKey = rows.filter((row) => row.okxConnectionId && row.status !== "opening").map((row) => `${row._id}:${row.contractsSz}`).join(",");
   const fundingFor = useOkxPositionFunding(fundingKey ? okxStatus?.connection?.revision : undefined, fundingKey);
+  const [editing, setEditing] = useState<Id<"livePositions"> | null>(null);
+  const exitPosition = rows.find((p) => p._id === editing && p.status === "open");
+  const open = rows.filter((p) => p.status === "open");
+  const closes = usePositionCloses(async (p: Doc<"livePositions">) => {
+    if (!convex) return "OKX trading is unavailable.";
+    const result = await convex.action(api.liveTrading.close, { positionId: p._id });
+    if (result.outcome === "closed_externally" || (result.outcome === "filled" && result.exit !== null)) return null;
+    return result.error ?? (result.outcome === "filled" ? "Partially filled. The remaining size is still open." : "Waiting for OKX to confirm the close.");
+  }, positionLabel);
 
-if loading || error || rows.length
+if loading || error || rows.length || closes.busy || closes.result
   section(aria-label="Open OKX positions")
     if loading
       p.lp-grid-empty(role="status") Loading OKX positions…
@@ -26,6 +48,10 @@ if loading || error || rows.length
           h2(className='flex items-center gap-2')
             Icon(name='okx' className='text-(--text-primary)')
             strong OKX Live
+        if open.length || closes.busy
+          PositionCloseAllButton(venue="OKX" disabled={Boolean(closes.busy) || !open.length} busy={Boolean(closes.busy)} onClick={() => closes.review(open)})
+        if closes.result
+          PositionCloseResults(result={closes.result})
         each position in rows key position._id
           scope
             setup
@@ -49,6 +75,19 @@ if loading || error || rows.length
               ~ opening={opening}
               ~ detail={createElement("span", { className: "sim-muted whitespace-normal portrait:text-right" }, label)}
               ~ )
-              if position.status !== "open"
+              if position.status === "open"
+                fragment
+                  PositionExitButton(base={position.base} targets={position.exitTargets} format={(value) => fmtUsd(value, true)} disabled={Boolean(closes.busy)} onEdit={() => setEditing(position._id)})
+                  PositionCloseButton(base={position.base} busy={closes.busy?.some((row) => row._id === position._id)} disabled={Boolean(closes.busy)} onClose={() => closes.review([position])})
+              else
                 span.sim-muted.whitespace-nowrap.ps-4(role="status") #{opening ? "Opening on OKX…" : "Closing on OKX…"}
-              Link.pos-close(to="/perps/$assetId" params={{ assetId: position.base }} search={search} aria-label={`Manage ${position.base} position on ${label}`} className="m-3 inline-flex min-h-12 items-center no-underline portrait:ms-auto!") Manage
+        if exitPosition
+          PositionExitModal(
+            ~ key={exitPosition._id}
+            ~ row={{ key: exitPosition._id, instId: exitPosition.instId, base: exitPosition.base, position: { ...exitPosition, openedAt: exitPosition.openedAt ?? 0 } }}
+            ~ mode="cloud" okx={positionLabel(exitPosition)}
+            ~ onSave={async (targets) => { if (!convex) return "OKX trading is unavailable."; await convex.mutation(api.liveTrading.setExitTargets, { positionId: exitPosition._id, ...targets }); return null; }}
+            ~ onClose={() => setEditing(null)}
+            ~ )
+        if closes.selection
+          PositionCloseDialog(venue="OKX" labels={closes.selection.map(positionLabel)} onConfirm={closes.confirm} onCancel={closes.cancel})
